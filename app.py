@@ -25,26 +25,31 @@ def hash_password(raw_password: str) -> str:
 
 
 def get_google_oauth_config() -> dict:
-    """Membaca kredensial Google OAuth dari st.secrets (mendukung format [auth.google] maupun root)."""
+    """Membaca kredensial Google OAuth 2.0 dari st.secrets."""
     try:
         client_id = st.secrets.get("GOOGLE_CLIENT_ID", "")
         client_secret = st.secrets.get("GOOGLE_CLIENT_SECRET", "")
-        redirect_uri = st.secrets.get(
-            "GOOGLE_REDIRECT_URI",
-            "https://dapurkos-rmruc6hnqhqrdghfsvv2co.streamlit.app",
-        )
+        redirect_uri = st.secrets.get("GOOGLE_REDIRECT_URI", "")
+
         if not client_id and "auth" in st.secrets:
             auth_sec = st.secrets["auth"]
             if "redirect_uri" in auth_sec:
-                # Hapus suffix /oauth2callback jika memakai format lama agar cocok dengan root app
                 redirect_uri = auth_sec["redirect_uri"].replace("/oauth2callback", "")
             if "google" in auth_sec:
                 client_id = auth_sec["google"].get("client_id", "")
                 client_secret = auth_sec["google"].get("client_secret", "")
+
+        client_id = client_id.strip()
+        client_secret = client_secret.strip()
+        redirect_uri = redirect_uri.strip().rstrip("/")
+
+        if not client_id.endswith(".apps.googleusercontent.com") or not client_secret or not redirect_uri:
+            return {"client_id": "", "client_secret": "", "redirect_uri": ""}
+
         return {
-            "client_id": client_id.strip(),
-            "client_secret": client_secret.strip(),
-            "redirect_uri": redirect_uri.strip().rstrip("/"),
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "redirect_uri": redirect_uri,
         }
     except Exception:
         return {"client_id": "", "client_secret": "", "redirect_uri": ""}
@@ -59,6 +64,7 @@ def build_google_auth_url(role: str) -> str:
         "scope": "openid email profile",
         "state": f"dapurkos_{role}",
         "prompt": "select_account",
+        "access_type": "online",
     }
     return f"https://accounts.google.com/o/oauth2/v2/auth?{urllib.parse.urlencode(params)}"
 
@@ -91,7 +97,7 @@ def exchange_google_code(code: str) -> dict:
 
 
 # ==========================================
-# PAYMENT GATEWAY HELPERS (MIDTRANS SNAP & IRIS)
+# PAYMENT GATEWAY HELPERS (MIDTRANS SNAP)
 # ==========================================
 def get_midtrans_server_key() -> str:
     try:
@@ -110,17 +116,20 @@ def create_midtrans_transaction(
     items: list,
 ) -> dict:
     server_key = get_midtrans_server_key()
-    va_number = f"88010{random.randint(1000000000, 9999999999)}"
-    qris_ref = f"QRIS-DK-{random.randint(100000, 999999)}"
-
-    if not server_key:
+    if not server_key or "XXXX" in server_key:
         return {
-            "mode": "sandbox_simulator",
+            "status": "unconfigured",
             "order_id": order_id,
             "redirect_url": None,
-            "va_number": va_number,
-            "qris_ref": qris_ref,
+            "message": "MIDTRANS_SERVER_KEY belum dikonfigurasi pada Secrets server.",
         }
+
+    is_sandbox = server_key.startswith("SB-")
+    snap_url = (
+        "https://app.sandbox.midtrans.com/snap/v1/transactions"
+        if is_sandbox
+        else "https://app.midtrans.com/snap/v1/transactions"
+    )
 
     auth_token = base64.b64encode(f"{server_key}:".encode("utf-8")).decode("utf-8")
     headers = {
@@ -139,41 +148,47 @@ def create_midtrans_transaction(
         },
     }
     try:
-        resp = requests.post(
-            "https://app.sandbox.midtrans.com/snap/v1/transactions",
-            json=payload,
-            headers=headers,
-            timeout=12,
-        )
+        resp = requests.post(snap_url, json=payload, headers=headers, timeout=12)
         data = resp.json()
         if resp.status_code in (200, 201) and "redirect_url" in data:
             return {
-                "mode": "midtrans_live_sandbox",
+                "status": "ready",
                 "order_id": order_id,
                 "redirect_url": data["redirect_url"],
-                "va_number": va_number,
-                "qris_ref": qris_ref,
+                "message": "",
             }
-    except Exception:
-        pass
-
-    return {
-        "mode": "sandbox_simulator",
-        "order_id": order_id,
-        "redirect_url": None,
-        "va_number": va_number,
-        "qris_ref": qris_ref,
-    }
+        err_list = data.get("error_messages", ["Gagal membuat transaksi Midtrans."])
+        return {
+            "status": "error",
+            "order_id": order_id,
+            "redirect_url": None,
+            "message": ", ".join(err_list),
+        }
+    except Exception as exc:
+        return {
+            "status": "error",
+            "order_id": order_id,
+            "redirect_url": None,
+            "message": str(exc),
+        }
 
 
 def check_midtrans_status(order_id: str) -> str:
     server_key = get_midtrans_server_key()
-    if not server_key:
+    if not server_key or "XXXX" in server_key:
         return "pending"
+
+    is_sandbox = server_key.startswith("SB-")
+    status_url = (
+        f"https://api.sandbox.midtrans.com/v2/{order_id}/status"
+        if is_sandbox
+        else f"https://api.midtrans.com/v2/{order_id}/status"
+    )
+
     auth_token = base64.b64encode(f"{server_key}:".encode("utf-8")).decode("utf-8")
     try:
         resp = requests.get(
-            f"https://api.sandbox.midtrans.com/v2/{order_id}/status",
+            status_url,
             headers={"Accept": "application/json", "Authorization": f"Basic {auth_token}"},
             timeout=10,
         )
@@ -185,351 +200,9 @@ def check_midtrans_status(order_id: str) -> str:
 
 
 # ==========================================
-# DATA MASTER TERPADU (MITRA, MENU, PESANAN)
+# KONFIGURASI REFERENSI STATIS APLIKASI
 # ==========================================
-INITIAL_PARTNERS = {
-    1: {
-        "id": 1,
-        "name": "Dapur Sehat Ibu Ani",
-        "owner": "Ibu Ani Suryani",
-        "email": "ibu.ani@dapurkos.id",
-        "phone": "0812-1111-2222",
-        "password_hash": hash_password("mitra123"),
-        "provider": "email",
-        "rating": 4.8,
-        "reviews_count": 234,
-        "distance": 1.2,
-        "halal": True,
-        "img": "https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=600&h=400&fit=crop",
-        "loc": "Jl. Margonda Raya No.45, Depok",
-        "max_radius": 5,
-        "is_open": True,
-        "desc": "Catering rumahan dengan menu sehat dan bergizi. Menggunakan bahan organik pilihan, cocok untuk anak kos yang ingin makan sehat tanpa ribet.",
-        "badges": ["High Protein", "Dairy-Free"],
-        "balance_available": 2450000,
-        "balance_escrow": 210000,
-        "bank_name": "BCA",
-        "bank_account": "8820192831 a.n. Ani Suryani",
-        "menus": [
-            {
-                "id": 101,
-                "name": "Paket High Protein A",
-                "desc": "Ayam panggang, nasi merah, sayur bayam, telur rebus. Tinggi protein untuk mendukung aktivitasmu.",
-                "price": 30000,
-                "img": "https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=600&h=400&fit=crop",
-                "tags": ["High Protein"],
-                "allergens": ["Dairy-Free"],
-                "cal": 450,
-                "protein": 35,
-                "carb": 40,
-                "fat": 15,
-                "available": True,
-            },
-            {
-                "id": 102,
-                "name": "Paket High Protein B",
-                "desc": "Ikan salmon, kentang tumbuk, brokoli panggang. Menu premium kaya omega-3.",
-                "price": 40000,
-                "img": "https://images.unsplash.com/photo-1467003909585-2f8a72700288?w=600&h=400&fit=crop",
-                "tags": ["High Protein"],
-                "allergens": ["Nut-Free"],
-                "cal": 520,
-                "protein": 42,
-                "carb": 35,
-                "fat": 18,
-                "available": True,
-            },
-            {
-                "id": 103,
-                "name": "Paket Hemat Sehat",
-                "desc": "Ayam kukus bumbu rempah, nasi putih, tumis kangkung, tahu goreng.",
-                "price": 22000,
-                "img": "https://images.unsplash.com/photo-1490645935967-10de6ba17061?w=600&h=400&fit=crop",
-                "tags": ["Rendah Kalori"],
-                "allergens": [],
-                "cal": 380,
-                "protein": 28,
-                "carb": 45,
-                "fat": 10,
-                "available": True,
-            },
-        ],
-    },
-    2: {
-        "id": 2,
-        "name": "GreenBowl Catering",
-        "owner": "Raka Pratama",
-        "email": "greenbowl@dapurkos.id",
-        "phone": "0813-3333-4444",
-        "password_hash": hash_password("mitra123"),
-        "provider": "email",
-        "rating": 4.9,
-        "reviews_count": 512,
-        "distance": 0.8,
-        "halal": True,
-        "img": "https://images.unsplash.com/photo-1512621776951-a57141f2eefd?w=600&h=400&fit=crop",
-        "loc": "Jl. Kenari No.8, Beji, Depok",
-        "max_radius": 6,
-        "is_open": True,
-        "desc": "100% plant-based catering. Menu kreatif berbasis tumbuhan yang lezat dan bernutrisi tinggi. Tersertifikasi halal.",
-        "badges": ["Vegan", "Gluten-Free"],
-        "balance_available": 3820000,
-        "balance_escrow": 490000,
-        "bank_name": "Mandiri",
-        "bank_account": "1330019283746 a.n. Raka Pratama",
-        "menus": [
-            {
-                "id": 201,
-                "name": "Paket Vegan Delight",
-                "desc": "Buddha bowl dengan quinoa, edamame, avocado, hummus, dan sayuran segar.",
-                "price": 35000,
-                "img": "https://images.unsplash.com/photo-1512621776951-a57141f2eefd?w=600&h=400&fit=crop",
-                "tags": ["Vegan", "Gluten-Free"],
-                "allergens": ["Dairy-Free", "Nut-Free"],
-                "cal": 420,
-                "protein": 18,
-                "carb": 55,
-                "fat": 14,
-                "available": True,
-            },
-            {
-                "id": 202,
-                "name": "Paket Green Power",
-                "desc": "Smoothie bowl hijau, salad kacang merah, roti gandum toasted.",
-                "price": 32000,
-                "img": "https://images.unsplash.com/photo-1498837167922-ddd27525d352?w=600&h=400&fit=crop",
-                "tags": ["Vegan"],
-                "allergens": ["Gluten-Free"],
-                "cal": 350,
-                "protein": 15,
-                "carb": 50,
-                "fat": 10,
-                "available": True,
-            },
-        ],
-    },
-    3: {
-        "id": 3,
-        "name": "NutriBox",
-        "owner": "Dina Kartika",
-        "email": "nutribox@dapurkos.id",
-        "phone": "0815-5555-6666",
-        "password_hash": hash_password("mitra123"),
-        "provider": "email",
-        "rating": 4.7,
-        "reviews_count": 189,
-        "distance": 2.1,
-        "halal": True,
-        "img": "https://images.unsplash.com/photo-1490645935967-10de6ba17061?w=600&h=400&fit=crop",
-        "loc": "Jl. UI Timur No.22, Depok",
-        "max_radius": 5,
-        "is_open": True,
-        "desc": "Catering diet terjangkau untuk mahasiswa. Menu bergizi dengan porsi pas dan kalori terkontrol.",
-        "badges": ["Rendah Kalori", "Vegetarian"],
-        "balance_available": 1750000,
-        "balance_escrow": 0,
-        "bank_name": "BRI",
-        "bank_account": "034101009988502 a.n. Dina Kartika",
-        "menus": [
-            {
-                "id": 301,
-                "name": "Paket Rendah Kalori A",
-                "desc": "Salad ayam dengan dressing rendah lemak, buah segar, dan air infused lemon.",
-                "price": 28000,
-                "img": "https://images.unsplash.com/photo-1490645935967-10de6ba17061?w=600&h=400&fit=crop",
-                "tags": ["Rendah Kalori"],
-                "allergens": [],
-                "cal": 300,
-                "protein": 22,
-                "carb": 30,
-                "fat": 8,
-                "available": True,
-            },
-            {
-                "id": 302,
-                "name": "Paket Rendah Kalori B",
-                "desc": "Sup ayam sayuran, roti gandum, buah potong segar.",
-                "price": 25000,
-                "img": "https://images.unsplash.com/photo-1504674900247-0877df9cc836?w=600&h=400&fit=crop",
-                "tags": ["Rendah Kalori", "Vegetarian"],
-                "allergens": ["Dairy-Free"],
-                "cal": 280,
-                "protein": 20,
-                "carb": 35,
-                "fat": 6,
-                "available": True,
-            },
-        ],
-    },
-    4: {
-        "id": 4,
-        "name": "KetoKitchen",
-        "owner": "Chef Hendra",
-        "email": "ketokitchen@dapurkos.id",
-        "phone": "0817-7777-8888",
-        "password_hash": hash_password("mitra123"),
-        "provider": "email",
-        "rating": 4.6,
-        "reviews_count": 156,
-        "distance": 3.5,
-        "halal": True,
-        "img": "https://images.unsplash.com/photo-1504674900247-0877df9cc836?w=600&h=400&fit=crop",
-        "loc": "Jl. Sawangan Raya No.15, Depok",
-        "max_radius": 7,
-        "is_open": True,
-        "desc": "Spesialis menu keto dan low carb. Makanan tinggi lemak sehat, rendah karbohidrat untuk metabolisme optimal.",
-        "badges": ["Diet Keto", "Low Carb"],
-        "balance_available": 2900000,
-        "balance_escrow": 0,
-        "bank_name": "BNI",
-        "bank_account": "0981234567 a.n. Hendra Wijaya",
-        "menus": [
-            {
-                "id": 401,
-                "name": "Paket Keto Premium",
-                "desc": "Steak tenderloin, salad alpukat, keju panggang, almond butter.",
-                "price": 45000,
-                "img": "https://images.unsplash.com/photo-1504674900247-0877df9cc836?w=600&h=400&fit=crop",
-                "tags": ["Diet Keto", "Low Carb"],
-                "allergens": [],
-                "cal": 600,
-                "protein": 35,
-                "carb": 10,
-                "fat": 48,
-                "available": True,
-            }
-        ],
-    },
-}
-
-INITIAL_UNIFIED_ORDERS = [
-    {
-        "order_id": "#DK-20261128-001",
-        "partner_id": 1,
-        "catering_name": "Dapur Sehat Ibu Ani",
-        "menu_id": 101,
-        "menu_name": "Paket High Protein A",
-        "customer_email": "rina.sari@email.com",
-        "customer_name": "Rina Sari",
-        "customer_phone": "0812-3456-7890",
-        "address": "Kost Mawar, Jl. Margonda Raya No.12, Depok",
-        "duration_days": 7,
-        "current_day": 3,
-        "delivery_slot": "06:00 - 08:00 WIB",
-        "start_date": "25 Nov 2026",
-        "notes": "Porsi nasi merah standar, alergi produk susu.",
-        "total": 210000,
-        "payment_method": "GoPay",
-        "payment_status": "Lunas (Terverifikasi)",
-        "status": "Aktif",  # Baru | Aktif | Selesai
-        "daily_status": "Sedang Dimasak",
-        "img": "https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=400&h=300&fit=crop",
-    },
-    {
-        "order_id": "#DK-20261128-003",
-        "partner_id": 2,
-        "catering_name": "GreenBowl Catering",
-        "menu_id": 201,
-        "menu_name": "Paket Vegan Delight",
-        "customer_email": "rina.sari@email.com",
-        "customer_name": "Rina Sari",
-        "customer_phone": "0812-3456-7890",
-        "address": "Kost Mawar, Jl. Margonda Raya No.12, Depok",
-        "duration_days": 14,
-        "current_day": 12,
-        "delivery_slot": "06:00 - 08:00 WIB",
-        "start_date": "16 Nov 2026",
-        "notes": "Tanpa bawang bombay mentah.",
-        "total": 490000,
-        "payment_method": "Virtual Account BCA",
-        "payment_status": "Lunas (Terverifikasi)",
-        "status": "Aktif",
-        "daily_status": "Sedang Dikirim",
-        "img": "https://images.unsplash.com/photo-1512621776951-a57141f2eefd?w=400&h=300&fit=crop",
-    },
-    {
-        "order_id": "#DK-20261128-105",
-        "partner_id": 1,
-        "catering_name": "Dapur Sehat Ibu Ani",
-        "menu_id": 102,
-        "menu_name": "Paket High Protein B",
-        "customer_email": "nadia@email.com",
-        "customer_name": "Nadia Putri",
-        "customer_phone": "0812-8899-1122",
-        "address": "Kost Putri Melati, Jl. Kober No.14, Beji, Depok",
-        "duration_days": 14,
-        "current_day": 0,
-        "delivery_slot": "06:00 - 08:00 WIB",
-        "start_date": "29 Nov 2026",
-        "notes": "Tolong tanpa sambal dan tanpa kacang ya Kak.",
-        "total": 492800,
-        "payment_method": "QRIS",
-        "payment_status": "Lunas (Terverifikasi)",
-        "status": "Baru",
-        "daily_status": "Menunggu Konfirmasi Mitra",
-        "img": "https://images.unsplash.com/photo-1467003909585-2f8a72700288?w=400&h=300&fit=crop",
-    },
-    {
-        "order_id": "#DK-20261110-019",
-        "partner_id": 3,
-        "catering_name": "NutriBox",
-        "menu_id": 302,
-        "menu_name": "Paket Rendah Kalori B",
-        "customer_email": "rina.sari@email.com",
-        "customer_name": "Rina Sari",
-        "customer_phone": "0812-3456-7890",
-        "address": "Kost Mawar, Jl. Margonda Raya No.12, Depok",
-        "duration_days": 7,
-        "current_day": 7,
-        "delivery_slot": "11:00 - 13:00 WIB",
-        "start_date": "03 Nov 2026",
-        "notes": "-",
-        "total": 245000,
-        "payment_method": "OVO",
-        "payment_status": "Lunas (Terverifikasi)",
-        "status": "Selesai",
-        "daily_status": "Selesai",
-        "img": "https://images.unsplash.com/photo-1504674900247-0877df9cc836?w=400&h=300&fit=crop",
-    },
-]
-
-INITIAL_REVIEWS = [
-    {
-        "id": 1,
-        "partner_id": 1,
-        "customer": "Budi Santoso",
-        "menu": "Paket High Protein A",
-        "rating": 5,
-        "date": "20 Nov 2026",
-        "text": "Makanannya enak banget! Porsi pas, bumbunya mantap. Sudah langganan 3 bulan dan selalu puas.",
-        "reply": "Terima kasih banyak Kak Budi sudah setia berlangganan di Dapur Sehat Ibu Ani! Sehat selalu ya.",
-    },
-    {
-        "id": 2,
-        "partner_id": 1,
-        "customer": "Dewi Lestari",
-        "menu": "Paket Hemat Sehat",
-        "rating": 4,
-        "date": "18 Nov 2026",
-        "text": "Menu variatif dan sehat. Sayangnya kadang nasi agak sedikit lembek, tapi lauknya juara.",
-        "reply": "",
-    },
-    {
-        "id": 3,
-        "partner_id": 2,
-        "customer": "Siti Nurhaliza",
-        "menu": "Paket Vegan Delight",
-        "rating": 5,
-        "date": "21 Nov 2026",
-        "text": "Buddha bowl-nya segar banget, hummus-nya creamy dan tidak eneg. Packaging juga ramah lingkungan.",
-        "reply": "",
-    },
-]
-
-INITIAL_PAYOUTS = [
-    {"partner_id": 1, "date": "20 Nov 2026", "ref": "IRIS-882910", "dest": "BCA •••• 2831", "amount": 1500000, "status": "Berhasil"},
-    {"partner_id": 2, "date": "19 Nov 2026", "ref": "IRIS-882401", "dest": "Mandiri •••• 3746", "amount": 2500000, "status": "Berhasil"},
-]
+DEFAULT_COVER_IMG = "https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=600&h=400&fit=crop"
 
 DURATIONS = [
     {"label": "1 Hari", "days": 1, "discount": 1.00},
@@ -579,37 +252,24 @@ PAYMENT_CHANNELS = {
 
 
 # ==========================================
-# SESSION STATE & OAUTH CALLBACK HANDLER
+# SESSION STATE (BERSIH TANPA DATA DUMMY)
 # ==========================================
 def init_state():
-    default_customers = {
-        "rina.sari@email.com": {
-            "name": "Rina Sari",
-            "email": "rina.sari@email.com",
-            "phone": "0812-3456-7890",
-            "password_hash": hash_password("123456"),
-            "provider": "email",
-            "address_label": "Kost Mawar",
-            "address_full": "Jl. Margonda Raya No.12, Depok, Jawa Barat 16424",
-            "payment_default": "GoPay",
-            "diet_pref": ["High Protein"],
-        }
-    }
     defaults = {
         "authenticated": False,
-        "role": "pembeli",  # "pembeli" | "mitra"
-        "customers": default_customers,
-        "partners": INITIAL_PARTNERS,
-        "active_customer": dict(default_customers["rina.sari@email.com"]),
-        "active_partner_id": 1,
+        "role": "pembeli",
+        "customers": {},
+        "partners": {},
+        "active_customer": None,
+        "active_partner_id": None,
         "cust_page": "home",
         "mitra_page": "dashboard",
-        "favorites": {1, 2},
+        "favorites": set(),
         "cart": [],
         "pending_payment": None,
-        "selected_catering_id": 1,
-        "selected_menu_id": 101,
-        "review_target": {"partner_id": 3, "menu": "Paket Rendah Kalori B", "catering": "NutriBox"},
+        "selected_catering_id": None,
+        "selected_menu_id": None,
+        "review_target": None,
         "home_category": "Semua",
         "filter_query": "",
         "filter_diets": ["Semua"],
@@ -617,12 +277,12 @@ def init_state():
         "filter_nut_free": False,
         "filter_gluten_free": False,
         "filter_halal": False,
-        "filter_rating": 3.0,
-        "filter_price": 60000,
-        "filter_dist": 5,
-        "orders": INITIAL_UNIFIED_ORDERS,
-        "reviews": INITIAL_REVIEWS,
-        "payouts": INITIAL_PAYOUTS,
+        "filter_rating": 1.0,
+        "filter_price": 100000,
+        "filter_dist": 15,
+        "orders": [],
+        "reviews": [],
+        "payouts": [],
         "oauth_error": "",
     }
     for k, v in defaults.items():
@@ -639,13 +299,13 @@ def login_as_customer(email: str, name: str, provider: str = "email"):
         st.session_state.customers[em] = {
             "name": name,
             "email": em,
-            "phone": "0812-0000-0000",
+            "phone": "",
             "password_hash": "",
             "provider": provider,
             "address_label": "Kost Saya",
-            "address_full": "Jl. Margonda Raya, Depok, Jawa Barat",
+            "address_full": "",
             "payment_default": "GoPay",
-            "diet_pref": ["High Protein"],
+            "diet_pref": [],
         }
     else:
         st.session_state.customers[em]["provider"] = provider
@@ -669,23 +329,23 @@ def login_as_partner(email: str, name: str, provider: str = "email"):
             "name": f"Dapur {alias}",
             "owner": name or "Mitra DapurKos",
             "email": em,
-            "phone": "0812-0000-0000",
+            "phone": "",
             "password_hash": "",
             "provider": provider,
-            "rating": 5.0,
+            "rating": 0.0,
             "reviews_count": 0,
             "distance": 1.0,
             "halal": True,
-            "img": "https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=600&h=400&fit=crop",
-            "loc": "Jl. Margonda Raya, Depok",
+            "img": DEFAULT_COVER_IMG,
+            "loc": "",
             "max_radius": 5,
             "is_open": True,
-            "desc": "Katering sehat mitra baru DapurKos.id untuk mahasiswa dan anak kos.",
-            "badges": ["High Protein"],
+            "desc": "",
+            "badges": [],
             "balance_available": 0,
             "balance_escrow": 0,
             "bank_name": "BCA",
-            "bank_account": f"8800112233 a.n. {name}",
+            "bank_account": "",
             "menus": [],
         }
         st.session_state.active_partner_id = new_id
@@ -830,14 +490,6 @@ st.markdown(
 .nutrition-val { font-size: 1.15rem; font-weight: 800; color: #15421F; }
 .nutrition-lbl { font-size: 0.75rem; color: #6C757D; }
 
-.payment-box {
-    background: #F8F9FA;
-    border: 2px dashed #15421F;
-    border-radius: 14px;
-    padding: 20px;
-    text-align: center;
-    margin: 14px 0;
-}
 .prep-box {
     background: #F8F9FA;
     border: 1px solid #DEE2E6;
@@ -866,20 +518,31 @@ def format_rupiah(amount: int) -> str:
     return f"Rp{amount:,.0f}".replace(",", ".")
 
 
-def get_partner(partner_id: int) -> dict:
-    return st.session_state.partners.get(partner_id, list(st.session_state.partners.values())[0])
+def get_partner(partner_id):
+    if partner_id is None:
+        return None
+    return st.session_state.partners.get(partner_id)
 
 
 def get_partner_min_price(partner: dict) -> int:
-    avail = [m["price"] for m in partner["menus"] if m.get("available", True)]
-    return min(avail) if avail else 25000
+    avail = [m["price"] for m in partner.get("menus", []) if m.get("available", True)]
+    return min(avail) if avail else 0
 
 
-def get_menu(partner_id: int, menu_id: int) -> dict:
+def get_menu(partner_id, menu_id):
     p = get_partner(partner_id)
-    if not p["menus"]:
-        return {}
+    if not p or not p.get("menus"):
+        return None
     return next((m for m in p["menus"] if m["id"] == menu_id), p["menus"][0])
+
+
+def recalculate_partner_rating(partner_id: int):
+    p = get_partner(partner_id)
+    if not p:
+        return
+    p_revs = [r["rating"] for r in st.session_state.reviews if r["partner_id"] == partner_id]
+    p["reviews_count"] = len(p_revs)
+    p["rating"] = round(sum(p_revs) / len(p_revs), 1) if p_revs else 0.0
 
 
 # ==========================================
@@ -906,7 +569,7 @@ def render_unified_auth():
 
     _, center, _ = st.columns([0.5, 2.4, 0.5])
     with center:
-        # Pemilih Peran (Pembeli vs Mitra Katering)
+        # 1. Pemilih Peran
         st.markdown("#### 1️⃣ Pilih Peran Akun")
         role_choice = st.radio(
             "Masuk sebagai:",
@@ -916,54 +579,34 @@ def render_unified_auth():
         )
         selected_role = "mitra" if "Mitra" in role_choice else "pembeli"
 
-        # Sign in with Google (OAuth 2.0 Langsung + Fallback Simulasi)
+        # 2. Sign in with Google (OAuth 2.0)
         with st.container(border=True):
-            st.markdown("#### 2️⃣ Masuk Cepat dengan Google")
+            st.markdown("#### 2️⃣ Masuk dengan Akun Google")
             g_cfg = get_google_oauth_config()
-            if g_cfg["client_id"] and g_cfg["client_secret"]:
+            if g_cfg["client_id"] and g_cfg["client_secret"] and g_cfg["redirect_uri"]:
                 auth_url = build_google_auth_url(selected_role)
                 st.link_button(
-                    f"🔵 Lanjutkan dengan Akun Google ({'Mitra' if selected_role == 'mitra' else 'Pembeli'})",
+                    f"🔵 Pilih Akun Google & Masuk ({'Mitra' if selected_role == 'mitra' else 'Pembeli'})",
                     url=auth_url,
                     type="primary",
                     use_container_width=True,
                 )
             else:
-                st.caption(
-                    "Kredensial `GOOGLE_CLIENT_ID` belum diisi di Secrets. "
-                    "Gunakan simulasi Google 1-klik di bawah untuk langsung masuk:"
-                )
-                default_sim = "ibu.ani@dapurkos.id" if selected_role == "mitra" else "rina.sari@gmail.com"
-                gc1, gc2 = st.columns([2, 1])
-                with gc1:
-                    sim_email = st.text_input("Email Google", value=default_sim, label_visibility="collapsed")
-                with gc2:
-                    if st.button("🔵 Masuk Google", type="primary", use_container_width=True):
-                        em = sim_email.strip() or default_sim
-                        nm = em.split("@")[0].replace(".", " ").title()
-                        if selected_role == "mitra":
-                            login_as_partner(em, nm, provider="google")
-                        else:
-                            login_as_customer(em, nm, provider="google")
-                        st.rerun()
+                st.info("Kredensial Google OAuth 2.0 belum dikonfigurasi pada server.")
 
-        # Login & Register Manual
+        # 3. Login & Daftar Akun Manual
         tab_in, tab_up = st.tabs(["🔑 Masuk dengan Email & Sandi", "📝 Daftar Akun Baru"])
 
         with tab_in:
             with st.form("unified_login_form"):
-                def_em = "ibu.ani@dapurkos.id" if selected_role == "mitra" else "rina.sari@email.com"
-                def_pw = "mitra123" if selected_role == "mitra" else "123456"
-                in_email = st.text_input("Email", value=def_em)
-                in_pass = st.text_input("Kata Sandi", value=def_pw, type="password")
-                st.caption(
-                    "💡 **Akun Demo:** Pembeli (`rina.sari@email.com` / `123456`) • "
-                    "Mitra (`ibu.ani@dapurkos.id` / `mitra123`)"
-                )
+                in_email = st.text_input("Email", value="", placeholder="nama@email.com")
+                in_pass = st.text_input("Kata Sandi", value="", type="password", placeholder="Masukkan kata sandi")
 
                 if st.form_submit_button("Masuk Sekarang", type="primary", use_container_width=True):
                     em_clean = in_email.strip().lower()
-                    if selected_role == "mitra":
+                    if not em_clean or not in_pass:
+                        st.error("Masukkan email dan kata sandi terlebih dahulu.")
+                    elif selected_role == "mitra":
                         found_p = next(
                             (p for p in st.session_state.partners.values() if p["email"].lower() == em_clean),
                             None,
@@ -974,7 +617,7 @@ def render_unified_auth():
                             st.session_state.authenticated = True
                             st.rerun()
                         else:
-                            st.error("Email atau kata sandi Mitra Katering tidak cocok.")
+                            st.error("Akun Mitra Katering tidak ditemukan atau kata sandi salah.")
                     else:
                         found_c = st.session_state.customers.get(em_clean)
                         if found_c and found_c["password_hash"] == hash_password(in_pass):
@@ -983,17 +626,17 @@ def render_unified_auth():
                             st.session_state.authenticated = True
                             st.rerun()
                         else:
-                            st.error("Email atau kata sandi Pembeli tidak cocok.")
+                            st.error("Akun Pembeli tidak ditemukan atau kata sandi salah.")
 
         with tab_up:
             if selected_role == "pembeli":
                 with st.form("reg_customer_form"):
-                    c_name = st.text_input("Nama Lengkap", placeholder="Contoh: Budi Santoso")
-                    c_email = st.text_input("Email", placeholder="budi@email.com")
-                    c_phone = st.text_input("Nomor WhatsApp", placeholder="0812-xxxx-xxxx")
-                    c_addr_lbl = st.text_input("Nama Kost / Asrama", value="Kost Putra Melati")
-                    c_addr_full = st.text_input("Alamat Lengkap", value="Jl. Margonda Raya No.20, Depok")
-                    c_pass = st.text_input("Buat Kata Sandi", type="password")
+                    c_name = st.text_input("Nama Lengkap", placeholder="Nama lengkap kamu")
+                    c_email = st.text_input("Email", placeholder="nama@email.com")
+                    c_phone = st.text_input("Nomor WhatsApp", placeholder="08xxxxxxxxxx")
+                    c_addr_lbl = st.text_input("Nama Kost / Asrama", placeholder="Contoh: Kost Melati")
+                    c_addr_full = st.text_input("Alamat Lengkap", placeholder="Jalan, nomor, kelurahan, kota")
+                    c_pass = st.text_input("Buat Kata Sandi", type="password", placeholder="Minimal 6 karakter")
                     if st.form_submit_button("Daftar sebagai Pembeli", type="primary", use_container_width=True):
                         em = c_email.strip().lower()
                         if not c_name.strip() or not em or not c_pass:
@@ -1004,26 +647,26 @@ def render_unified_auth():
                             st.session_state.customers[em] = {
                                 "name": c_name.strip(),
                                 "email": em,
-                                "phone": c_phone.strip() or "0812-0000-0000",
+                                "phone": c_phone.strip(),
                                 "password_hash": hash_password(c_pass),
                                 "provider": "email",
-                                "address_label": c_addr_lbl.strip() or "Kost Saya",
-                                "address_full": c_addr_full.strip() or "Depok, Jawa Barat",
+                                "address_label": c_addr_lbl.strip() or "Alamat Utama",
+                                "address_full": c_addr_full.strip(),
                                 "payment_default": "GoPay",
-                                "diet_pref": ["High Protein"],
+                                "diet_pref": [],
                             }
                             login_as_customer(em, c_name.strip(), provider="email")
                             st.rerun()
             else:
                 with st.form("reg_partner_form"):
-                    p_store = st.text_input("Nama Katering / Dapur", placeholder="Contoh: Dapur Sehat Nusantara")
-                    p_owner = st.text_input("Nama Pemilik / PIC", placeholder="Contoh: Siti Rahmawati")
-                    p_email = st.text_input("Email Usaha", placeholder="dapur@email.com")
-                    p_phone = st.text_input("Nomor WhatsApp Dapur", placeholder="0812-xxxx-xxxx")
-                    p_loc = st.text_input("Alamat Dapur", value="Jl. Margonda Raya No.10, Depok")
+                    p_store = st.text_input("Nama Katering / Dapur", placeholder="Nama usaha katering")
+                    p_owner = st.text_input("Nama Pemilik / PIC", placeholder="Nama lengkap pemilik")
+                    p_email = st.text_input("Email Usaha", placeholder="usaha@email.com")
+                    p_phone = st.text_input("Nomor WhatsApp Dapur", placeholder="08xxxxxxxxxx")
+                    p_loc = st.text_input("Alamat Dapur", placeholder="Alamat lengkap dapur")
                     p_bank = st.selectbox("Rekening / E-Wallet Payout", ["BCA", "Mandiri", "BRI", "BNI", "GoPay", "OVO", "DANA"])
-                    p_acc = st.text_input("Nomor Rekening / No. HP & Atas Nama", placeholder="1234567890 a.n. Siti")
-                    p_pass = st.text_input("Buat Kata Sandi", type="password")
+                    p_acc = st.text_input("Nomor Rekening / No. HP & Atas Nama", placeholder="Nomor rekening a.n. Nama")
+                    p_pass = st.text_input("Buat Kata Sandi", type="password", placeholder="Minimal 6 karakter")
                     if st.form_submit_button("Daftar sebagai Mitra Katering", type="primary", use_container_width=True):
                         em = p_email.strip().lower()
                         if not p_store.strip() or not em or not p_pass:
@@ -1037,23 +680,23 @@ def render_unified_auth():
                                 "name": p_store.strip(),
                                 "owner": p_owner.strip() or "Mitra DapurKos",
                                 "email": em,
-                                "phone": p_phone.strip() or "0812-0000-0000",
+                                "phone": p_phone.strip(),
                                 "password_hash": hash_password(p_pass),
                                 "provider": "email",
-                                "rating": 5.0,
+                                "rating": 0.0,
                                 "reviews_count": 0,
                                 "distance": 1.0,
                                 "halal": True,
-                                "img": "https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=600&h=400&fit=crop",
+                                "img": DEFAULT_COVER_IMG,
                                 "loc": p_loc.strip(),
                                 "max_radius": 5,
                                 "is_open": True,
-                                "desc": f"Katering sehat {p_store.strip()} di DapurKos.id.",
-                                "badges": ["High Protein"],
+                                "desc": "",
+                                "badges": [],
                                 "balance_available": 0,
                                 "balance_escrow": 0,
                                 "bank_name": p_bank,
-                                "bank_account": p_acc.strip() or "Belum diisi",
+                                "bank_account": p_acc.strip(),
                                 "menus": [],
                             }
                             st.session_state.active_partner_id = new_id
@@ -1063,19 +706,25 @@ def render_unified_auth():
 
 
 # ==========================================
-# TOP BAR TERPADU (BISA SWITCH MODE & LOGOUT)
+# TOP BAR TERPADU (SWITCH MODE & LOGOUT)
 # ==========================================
 def render_unified_topbar():
     is_mitra = st.session_state.role == "mitra"
     if is_mitra:
         partner = get_partner(st.session_state.active_partner_id)
-        title_line = f"🏪 {partner['name']} (PIC: {partner['owner']})"
-        sub_line = f"📍 {partner['loc']} · ⭐ {partner['rating']} · {'🟢 Buka' if partner['is_open'] else '🔴 Tutup'}"
+        if partner:
+            loc_txt = partner["loc"] if partner["loc"] else "Alamat belum diatur"
+            title_line = f"🏪 {partner['name']} (PIC: {partner['owner']})"
+            sub_line = f"📍 {loc_txt} · ⭐ {partner['rating']} ({partner['reviews_count']} ulasan) · {'🟢 Buka' if partner['is_open'] else '🔴 Tutup'}"
+        else:
+            title_line = "🏪 Akun Mitra Katering"
+            sub_line = "Lengkapi profil dapur untuk mulai mengelola katering"
         role_label = "MODE MITRA KATERING"
     else:
-        cust = st.session_state.active_customer
+        cust = st.session_state.active_customer or {"name": "Pengguna", "address_label": "", "address_full": ""}
+        addr_txt = f"{cust['address_label']}, {cust['address_full']}".strip(", ") or "Alamat pengiriman belum diatur"
         title_line = f"👋 Halo, {cust['name']}"
-        sub_line = f"📍 {cust['address_label']}, {cust['address_full']}"
+        sub_line = f"📍 {addr_txt}"
         role_label = "MODE PEMBELI"
 
     col_left, col_right = st.columns([3.8, 1.4])
@@ -1096,10 +745,30 @@ def render_unified_topbar():
     with col_right:
         switch_lbl = "🛍️ Pindah ke Pembeli" if is_mitra else "👨‍🍳 Pindah ke Mitra"
         if st.button(switch_lbl, key="switch_role_btn", use_container_width=True):
-            st.session_state.role = "pembeli" if is_mitra else "mitra"
+            if is_mitra:
+                partner = get_partner(st.session_state.active_partner_id)
+                if not st.session_state.active_customer and partner:
+                    login_as_customer(partner["email"], partner["owner"], provider=partner.get("provider", "email"))
+                else:
+                    st.session_state.role = "pembeli"
+            else:
+                cust = st.session_state.active_customer
+                if cust:
+                    existing_p = next(
+                        (p for p in st.session_state.partners.values() if p["email"].lower() == cust["email"].lower()),
+                        None,
+                    )
+                    if existing_p:
+                        st.session_state.active_partner_id = existing_p["id"]
+                    else:
+                        st.session_state.active_partner_id = None
+                st.session_state.role = "mitra"
             st.rerun()
+
         if st.button("🚪 Keluar (Logout)", key="logout_btn", use_container_width=True):
             st.session_state.authenticated = False
+            st.session_state.active_customer = None
+            st.session_state.active_partner_id = None
             st.query_params.clear()
             st.rerun()
 
@@ -1109,15 +778,17 @@ def render_unified_topbar():
 # ==============================================================================
 def render_customer_nav():
     cust = st.session_state.active_customer
+    cust_em = cust["email"] if cust else ""
     my_active_orders = [
-        o for o in st.session_state.orders if o["customer_email"] == cust["email"] and o["status"] != "Selesai"
+        o for o in st.session_state.orders if o["customer_email"] == cust_em and o["status"] != "Selesai"
     ]
+    valid_favs = [fid for fid in st.session_state.favorites if fid in st.session_state.partners]
     nav_items = [
         ("home", "🏠 Beranda"),
         ("filter", "🔍 Cari & Filter"),
         ("cart", f"🛒 Keranjang ({len(st.session_state.cart)})"),
         ("orders", f"📦 Pesanan ({len(my_active_orders)})"),
-        ("favorites", f"❤️ Favorit ({len(st.session_state.favorites)})"),
+        ("favorites", f"❤️ Favorit ({len(valid_favs)})"),
         ("profile", "👤 Profil"),
     ]
     cols = st.columns(len(nav_items))
@@ -1139,17 +810,22 @@ def render_catering_card(p: dict, prefix: str):
     is_fav = p["id"] in st.session_state.favorites
     min_price = get_partner_min_price(p)
     with st.container(border=True):
-        st.image(p["img"], use_container_width=True)
-        badges_html = "".join(f'<span class="badge-pill">{b}</span>' for b in p["badges"])
+        st.image(p.get("img") or DEFAULT_COVER_IMG, use_container_width=True)
+        badges_html = "".join(f'<span class="badge-pill">{b}</span>' for b in p.get("badges", []))
         if not p.get("is_open", True):
             badges_html += '<span class="badge-red">Tutup Sementara</span>'
-        st.markdown(badges_html, unsafe_allow_html=True)
+        if badges_html:
+            st.markdown(badges_html, unsafe_allow_html=True)
         st.markdown(f"**{p['name']}**")
         st.caption(f"⭐ {p['rating']} ({p['reviews_count']} review) · 📍 {p['distance']} km")
-        st.markdown(
-            f'<div class="price-tag">{format_rupiah(min_price)} <span style="font-size:0.78rem;color:#6c757d;font-weight:400;">/ hari</span></div>',
-            unsafe_allow_html=True,
-        )
+        if min_price > 0:
+            st.markdown(
+                f'<div class="price-tag">{format_rupiah(min_price)} <span style="font-size:0.78rem;color:#6c757d;font-weight:400;">/ hari</span></div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            st.caption("Menu belum tersedia")
+
         b1, b2 = st.columns([3, 1])
         with b1:
             if st.button("Lihat Menu", key=f"{prefix}_open_{p['id']}", use_container_width=True, type="primary"):
@@ -1181,26 +857,6 @@ def cust_home():
             st.session_state.cust_page = "filter"
             st.rerun()
 
-    p1, p2, p3 = st.columns(3)
-    with p1:
-        st.markdown(
-            '<div class="promo-box promo-green"><h4>🎉 Diskon 30% Minggu Ini!</h4>'
-            "<p>Langganan 1 bulan paket diet sehat, mulai Rp25rb/hari.</p></div>",
-            unsafe_allow_html=True,
-        )
-    with p2:
-        st.markdown(
-            '<div class="promo-box promo-orange"><h4>🔥 Gratis Ongkir!</h4>'
-            "<p>Untuk langganan 7 hari pertama catering baru.</p></div>",
-            unsafe_allow_html=True,
-        )
-    with p3:
-        st.markdown(
-            '<div class="promo-box promo-blue"><h4>💪 Challenge Sehat 30 Hari</h4>'
-            "<p>Ikuti tantangan diet sehat dan dapatkan hadiah menarik!</p></div>",
-            unsafe_allow_html=True,
-        )
-
     st.markdown("### 🥗 Kategori Diet")
     cat_labels = [f"{icon} {name}" for name, icon in DIET_CATEGORIES]
     idx_cur = next((i for i, (n, _) in enumerate(DIET_CATEGORIES) if n == st.session_state.home_category), 0)
@@ -1209,11 +865,11 @@ def cust_home():
     st.session_state.home_category = chosen_cat
 
     all_partners = list(st.session_state.partners.values())
-    pop_list = all_partners if chosen_cat == "Semua" else [p for p in all_partners if chosen_cat in p["badges"]]
+    pop_list = all_partners if chosen_cat == "Semua" else [p for p in all_partners if chosen_cat in p.get("badges", [])]
 
     st.markdown("### Catering Populer 🔥")
     if not pop_list:
-        st.info(f"Belum ada catering pada kategori **{chosen_cat}**.")
+        st.info("Belum ada mitra catering yang terdaftar.")
     else:
         cols = st.columns(2)
         for i, p in enumerate(pop_list):
@@ -1221,11 +877,14 @@ def cust_home():
                 render_catering_card(p, "pop")
 
     st.markdown("### Terdekat dari Kamu 📍")
-    near_list = sorted(all_partners, key=lambda x: x["distance"])[:4]
-    cols_n = st.columns(2)
-    for i, p in enumerate(near_list):
-        with cols_n[i % 2]:
-            render_catering_card(p, "near")
+    near_list = sorted(all_partners, key=lambda x: x.get("distance", 1.0))[:4]
+    if not near_list:
+        st.info("Belum ada catering terdekat yang tersedia.")
+    else:
+        cols_n = st.columns(2)
+        for i, p in enumerate(near_list):
+            with cols_n[i % 2]:
+                render_catering_card(p, "near")
 
 
 def cust_filter():
@@ -1242,10 +901,18 @@ def cust_filter():
         gf_chk = ac2.checkbox("Bebas Gluten (Gluten-Free)", value=st.session_state.filter_gluten_free)
         hl_chk = ac2.checkbox("Halal Certified", value=st.session_state.filter_halal)
 
+        st.session_state.filter_dairy_free = df_chk
+        st.session_state.filter_nut_free = nf_chk
+        st.session_state.filter_gluten_free = gf_chk
+        st.session_state.filter_halal = hl_chk
+
         sc1, sc2, sc3 = st.columns(3)
-        min_r = sc1.slider("Rating Minimum", 1.0, 5.0, float(st.session_state.filter_rating), 0.5)
-        max_p = sc2.slider("Harga Maks/hari", 15000, 100000, int(st.session_state.filter_price), 5000)
-        max_d = sc3.slider("Jarak Maks (km)", 1, 15, int(st.session_state.filter_dist), 1)
+        min_r = sc1.slider("Rating Minimum", 0.0, 5.0, float(st.session_state.filter_rating), 0.5)
+        max_p = sc2.slider("Harga Maks/hari", 15000, 150000, int(st.session_state.filter_price), 5000)
+        max_d = sc3.slider("Jarak Maks (km)", 1, 20, int(st.session_state.filter_dist), 1)
+        st.session_state.filter_rating = min_r
+        st.session_state.filter_price = max_p
+        st.session_state.filter_dist = max_d
 
     req_tags = []
     if df_chk:
@@ -1258,60 +925,74 @@ def cust_filter():
     results = []
     ql = q.strip().lower()
     for p in st.session_state.partners.values():
+        if hl_chk and not p.get("halal", True):
+            continue
         if ql:
             if not (
                 ql in p["name"].lower()
-                or any(ql in b.lower() for b in p["badges"])
-                or any(ql in m["name"].lower() for m in p["menus"])
+                or any(ql in b.lower() for b in p.get("badges", []))
+                or any(ql in m["name"].lower() for m in p.get("menus", []))
             ):
                 continue
-        if diets and "Semua" not in diets and not any(b in diets for b in p["badges"]):
+        if diets and "Semua" not in diets and not any(b in diets for b in p.get("badges", [])):
             continue
         if req_tags:
-            all_t = set(p["badges"])
-            for m in p["menus"]:
-                all_t.update(m["allergens"])
+            all_t = set(p.get("badges", []))
+            for m in p.get("menus", []):
+                all_t.update(m.get("allergens", []))
             if not all(r in all_t for r in req_tags):
                 continue
-        if get_partner_min_price(p) > max_p or p["rating"] < min_r or p["distance"] > max_d:
+        min_p = get_partner_min_price(p)
+        if (min_p > 0 and min_p > max_p) or p.get("rating", 0.0) < min_r or p.get("distance", 1.0) > max_d:
             continue
         results.append(p)
 
     st.markdown(f"### Hasil ({len(results)} catering)")
-    cols = st.columns(2)
-    for i, p in enumerate(results):
-        with cols[i % 2]:
-            render_catering_card(p, "flt")
+    if not results:
+        st.info("Tidak ada catering yang sesuai dengan filter pencarian.")
+    else:
+        cols = st.columns(2)
+        for i, p in enumerate(results):
+            with cols[i % 2]:
+                render_catering_card(p, "flt")
 
 
 def cust_detail():
     p = get_partner(st.session_state.selected_catering_id)
+    if not p:
+        st.session_state.cust_page = "home"
+        st.rerun()
+        return
+
     if st.button("← Kembali ke Beranda"):
         st.session_state.cust_page = "home"
         st.rerun()
 
-    st.image(p["img"], use_container_width=True)
+    st.image(p.get("img") or DEFAULT_COVER_IMG, use_container_width=True)
     st.markdown(f"## {p['name']}")
-    st.markdown(f"⭐ **{p['rating']}** ({p['reviews_count']} review) · 📍 **{p['distance']} km** · {p['loc']}")
-    st.markdown("".join(f'<span class="badge-pill">{b}</span>' for b in p["badges"]), unsafe_allow_html=True)
-    st.write(p["desc"])
+    st.markdown(f"⭐ **{p['rating']}** ({p['reviews_count']} review) · 📍 **{p['distance']} km** · {p['loc'] or 'Lokasi belum diisi'}")
+    if p.get("badges"):
+        st.markdown("".join(f'<span class="badge-pill">{b}</span>' for b in p["badges"]), unsafe_allow_html=True)
+    if p.get("desc"):
+        st.write(p["desc"])
 
     t_menu, t_rev, t_info = st.tabs(["🍱 Daftar Paket Menu", "⭐ Ulasan Pelanggan", "ℹ️ Info Dapur"])
     with t_menu:
-        avail_menus = [m for m in p["menus"] if m.get("available", True)]
+        avail_menus = [m for m in p.get("menus", []) if m.get("available", True)]
         if not avail_menus:
-            st.info("Katering ini belum memiliki paket menu aktif.")
+            st.info("Katering ini belum menambahkan paket menu.")
         for m in avail_menus:
             with st.container(border=True):
                 c1, c2 = st.columns([1, 2.2])
                 with c1:
-                    st.image(m["img"], use_container_width=True)
+                    st.image(m.get("img") or DEFAULT_COVER_IMG, use_container_width=True)
                 with c2:
                     st.markdown(f"**{m['name']}**")
                     st.caption(m["desc"])
-                    tags_h = "".join(f'<span class="badge-pill">{t}</span>' for t in m["tags"])
-                    all_h = "".join(f'<span class="badge-warn">⚠️ {a}</span>' for a in m["allergens"])
-                    st.markdown(tags_h + all_h, unsafe_allow_html=True)
+                    tags_h = "".join(f'<span class="badge-pill">{t}</span>' for t in m.get("tags", []))
+                    all_h = "".join(f'<span class="badge-warn">⚠️ {a}</span>' for a in m.get("allergens", []))
+                    if tags_h or all_h:
+                        st.markdown(tags_h + all_h, unsafe_allow_html=True)
                     st.markdown(f'<div class="price-tag">{format_rupiah(m["price"])} / hari</div>', unsafe_allow_html=True)
                     if st.button("Pilih Durasi Langganan →", key=f"sel_m_{m['id']}", type="primary"):
                         st.session_state.selected_menu_id = m["id"]
@@ -1321,7 +1002,7 @@ def cust_detail():
     with t_rev:
         revs = [r for r in st.session_state.reviews if r["partner_id"] == p["id"]]
         if not revs:
-            st.info("Belum ada ulasan.")
+            st.info("Belum ada ulasan pelanggan.")
         for r in revs:
             with st.container(border=True):
                 st.markdown(f"**{r['customer']}** · _{r['date']}_ · {'⭐' * r['rating']}")
@@ -1330,18 +1011,23 @@ def cust_detail():
                     st.success(f"**Balasan {p['name']}:** {r['reply']}")
 
     with t_info:
-        st.write(f"**Alamat Dapur:** {p['loc']}")
-        st.write("**Jam Operasional:** Senin - Sabtu (06:00 - 20:00 WIB) | Minggu (07:00 - 15:00 WIB)")
+        st.write(f"**Alamat Dapur:** {p['loc'] or 'Belum diisi'}")
+        st.write(f"**Kontak Dapur:** {p['phone'] or 'Belum diisi'}")
 
 
 def cust_menu_detail():
     p = get_partner(st.session_state.selected_catering_id)
-    m = get_menu(p["id"], st.session_state.selected_menu_id)
+    m = get_menu(st.session_state.selected_catering_id, st.session_state.selected_menu_id)
+    if not p or not m:
+        st.session_state.cust_page = "home"
+        st.rerun()
+        return
+
     if st.button(f"← Kembali ke {p['name']}"):
         st.session_state.cust_page = "detail"
         st.rerun()
 
-    st.image(m["img"], use_container_width=True)
+    st.image(m.get("img") or DEFAULT_COVER_IMG, use_container_width=True)
     st.markdown(f"## {m['name']}")
     st.caption(f"Oleh **{p['name']}**")
     st.write(m["desc"])
@@ -1383,7 +1069,7 @@ def cust_cart():
     for idx, item in enumerate(st.session_state.cart):
         with st.container(border=True):
             c1, c2, c3 = st.columns([1, 3, 1])
-            c1.image(item["menu"]["img"], use_container_width=True)
+            c1.image(item["menu"].get("img") or DEFAULT_COVER_IMG, use_container_width=True)
             c2.markdown(f"**{item['menu']['name']}** ({item['partner']['name']})")
             c2.caption(f"Durasi: {item['duration']['label']} · {format_rupiah(item['total'])}")
             if c3.button("Hapus", key=f"del_ci_{idx}"):
@@ -1402,29 +1088,31 @@ def cust_cart():
 
     subtotal = sum(x["total"] for x in st.session_state.cart)
     ongkir = 5000
-    diskon = round(subtotal * 0.05)
-    grand_total = subtotal + ongkir - diskon
+    grand_total = subtotal + ongkir
 
     with st.container(border=True):
-        st.write(f"Subtotal: **{format_rupiah(subtotal)}** | Ongkir: **{format_rupiah(ongkir)}** | Diskon 5%: **-{format_rupiah(diskon)}**")
+        st.write(f"Subtotal: **{format_rupiah(subtotal)}** | Ongkir: **{format_rupiah(ongkir)}**")
         st.markdown(f"### Total Pembayaran: {format_rupiah(grand_total)}")
 
     if st.button("💳 Lanjut ke Pembayaran", type="primary", use_container_width=True):
         cust = st.session_state.active_customer
+        if not cust or not cust.get("address_full"):
+            st.warning("Lengkapi alamat pengiriman pada menu Profil terlebih dahulu sebelum checkout.")
+            return
+
         oid = f"DK-{datetime.now().strftime('%Y%m%d')}-{random.randint(1000, 9999)}"
         snap_items = [
             {"id": str(x["menu"]["id"]), "price": int(x["total"]), "quantity": 1, "name": x["menu"]["name"][:45]}
             for x in st.session_state.cart
         ]
         snap_items.append({"id": "ONGKIR", "price": ongkir, "quantity": 1, "name": "Ongkos Kirim"})
-        snap_items.append({"id": "DISKON", "price": -diskon, "quantity": 1, "name": "Diskon Langganan 5%"})
 
         gw = create_midtrans_transaction(
             order_id=oid,
             gross_amount=grand_total,
             customer_name=cust["name"],
             customer_email=cust["email"],
-            customer_phone=cust.get("phone", "081200000000"),
+            customer_phone=cust.get("phone") or "081200000000",
             enabled_payments=PAYMENT_CHANNELS[sel_ch]["enabled_payments"],
             items=snap_items,
         )
@@ -1454,7 +1142,7 @@ def finalize_customer_payment(pending: dict):
             "menu_name": item["menu"]["name"],
             "customer_email": cust["email"],
             "customer_name": cust["name"],
-            "customer_phone": cust.get("phone", "0812-0000-0000"),
+            "customer_phone": cust.get("phone") or "-",
             "address": f"{cust['address_label']}, {cust['address_full']}",
             "duration_days": item["duration"]["days"],
             "current_day": 0,
@@ -1464,16 +1152,16 @@ def finalize_customer_payment(pending: dict):
             "total": item["total"],
             "payment_method": pending["channel"],
             "payment_status": "Lunas (Terverifikasi)",
-            "status": "Baru",  # Langsung masuk ke tab 'Baru' di dashboard Mitra!
+            "status": "Baru",
             "daily_status": "Menunggu Konfirmasi Mitra",
-            "img": item["menu"]["img"],
+            "img": item["menu"].get("img") or DEFAULT_COVER_IMG,
         }
         st.session_state.orders.insert(0, new_order)
 
     st.session_state.cart = []
     st.session_state.pending_payment = None
     st.balloons()
-    st.toast("🎉 Pembayaran berhasil! Pesanan langsung masuk ke dapur Mitra Katering.")
+    st.toast("🎉 Pembayaran terverifikasi! Pesanan diteruskan ke Mitra Katering.")
     st.session_state.cust_page = "orders"
     st.rerun()
 
@@ -1495,38 +1183,27 @@ def cust_payment():
         st.markdown(f"**ID Transaksi:** `{pending['order_id']}` · **Metode:** {pending['channel']}")
         st.markdown(f"### Total Tagihan: {format_rupiah(pending['grand_total'])}")
 
-        if gw.get("mode") == "midtrans_live_sandbox" and gw.get("redirect_url"):
+        if gw.get("status") == "ready" and gw.get("redirect_url"):
             st.link_button(
-                "🌐 Buka Halaman Pembayaran Midtrans (GoPay / QRIS / VA)",
+                "🌐 Buka Halaman Pembayaran Midtrans",
                 url=gw["redirect_url"],
                 type="primary",
                 use_container_width=True,
             )
-            if st.button("🔄 Cek Status Pembayaran", type="primary", use_container_width=True):
-                if check_midtrans_status(pending["order_id"]) in ("settlement", "capture"):
+            if st.button("🔄 Verifikasi Status Pembayaran", type="primary", use_container_width=True):
+                tx_status = check_midtrans_status(pending["order_id"])
+                if tx_status in ("settlement", "capture"):
                     finalize_customer_payment(pending)
                 else:
-                    st.warning("Pembayaran belum terdeteksi lunas.")
+                    st.warning(f"Status transaksi saat ini: {tx_status}. Selesaikan pembayaran terlebih dahulu.")
         else:
-            st.info("🧪 **Mode Simulator Pembayaran Sandbox** — Klik konfirmasi di bawah untuk menyelesaikan pembayaran.")
-            code_display = gw["va_number"] if "Virtual Account" in pending["channel"] else gw["qris_ref"]
-            st.markdown(
-                f"""
-                <div class="payment-box">
-                    <div style="font-size:0.9rem;font-weight:700;color:#15421F;">{pending['channel']}</div>
-                    <div style="font-size:1.5rem;font-weight:800;margin:8px 0;letter-spacing:1px;">{code_display}</div>
-                    <div style="font-size:0.8rem;color:#6C757D;">a.n. PT DapurKos Indonesia</div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-            if st.button("✅ Simulasikan Pembayaran Lunas", type="primary", use_container_width=True):
-                finalize_customer_payment(pending)
+            st.error(gw.get("message") or "Gateway pembayaran belum siap.")
 
 
 def cust_orders():
     cust = st.session_state.active_customer
-    my_orders = [o for o in st.session_state.orders if o["customer_email"] == cust["email"]]
+    cust_em = cust["email"] if cust else ""
+    my_orders = [o for o in st.session_state.orders if o["customer_email"] == cust_em]
     aktif = [o for o in my_orders if o["status"] != "Selesai"]
     riwayat = [o for o in my_orders if o["status"] == "Selesai"]
 
@@ -1542,10 +1219,10 @@ def cust_orders():
                     f"<span class='badge-blue'>{o['daily_status']}</span> · 💳 {o['payment_method']}",
                     unsafe_allow_html=True,
                 )
-                prog = max(0.1, o["current_day"] / max(1, o["duration_days"]))
+                prog = max(0.0, min(1.0, o["current_day"] / max(1, o["duration_days"])))
                 st.progress(prog, text=f"Progres Langganan: Hari ke-{o['current_day']} dari {o['duration_days']} hari")
                 c1, c2 = st.columns([1, 4])
-                c1.image(o["img"], use_container_width=True)
+                c1.image(o.get("img") or DEFAULT_COVER_IMG, use_container_width=True)
                 c2.markdown(f"**{o['menu_name']}** — {o['catering_name']}")
                 c2.caption(f"Mulai {o['start_date']} ({o['delivery_slot']}) · Total: {format_rupiah(o['total'])}")
 
@@ -1556,7 +1233,7 @@ def cust_orders():
             with st.container(border=True):
                 st.markdown(f"**{h['menu_name']}** ({h['catering_name']}) · {h['duration_days']} Hari")
                 st.caption(f"Total: {format_rupiah(h['total'])}")
-                if st.button("⭐ Beri Review", key=f"rev_btn_{idx}"):
+                if st.button("⭐ Beri Review", key=f"rev_btn_{h['order_id']}_{idx}"):
                     st.session_state.review_target = {
                         "partner_id": h["partner_id"],
                         "menu": h["menu_name"],
@@ -1571,9 +1248,14 @@ def cust_review():
         st.session_state.cust_page = "orders"
         st.rerun()
     t = st.session_state.review_target
+    if not t:
+        st.session_state.cust_page = "orders"
+        st.rerun()
+        return
+
     st.markdown(f"## ⭐ Beri Review untuk {t['catering']}")
     rating = st.slider("Rating", 1, 5, 5)
-    txt = st.text_area("Ulasan")
+    txt = st.text_area("Ulasan", placeholder="Tuliskan pengalaman berlangganan kamu...")
     if st.button("Kirim Review", type="primary"):
         if txt.strip():
             st.session_state.reviews.insert(
@@ -1589,16 +1271,20 @@ def cust_review():
                     "reply": "",
                 },
             )
-            st.toast("✅ Review terkirim dan langsung muncul di halaman Mitra!")
+            recalculate_partner_rating(t["partner_id"])
+            st.toast("✅ Review terkirim!")
             st.session_state.cust_page = "orders"
             st.rerun()
+        else:
+            st.error("Tulis ulasan terlebih dahulu.")
 
 
 def cust_favorites():
     st.markdown("## ❤️ Catering Favorit")
     favs = [p for p in st.session_state.partners.values() if p["id"] in st.session_state.favorites]
     if not favs:
-        st.info("Belum ada favorit.")
+        st.info("Belum ada catering favorit.")
+        return
     cols = st.columns(2)
     for i, p in enumerate(favs):
         with cols[i % 2]:
@@ -1607,14 +1293,18 @@ def cust_favorites():
 
 def cust_profile():
     cust = st.session_state.active_customer
+    if not cust:
+        return
     st.markdown("## 👤 Profil Pengguna")
     with st.form("cust_prof_form"):
         nm = st.text_input("Nama Lengkap", value=cust["name"])
-        ph = st.text_input("Nomor WhatsApp", value=cust.get("phone", "0812-3456-7890"))
-        al = st.text_input("Label Alamat", value=cust["address_label"])
-        af = st.text_area("Alamat Lengkap", value=cust["address_full"])
+        ph = st.text_input("Nomor WhatsApp", value=cust.get("phone", ""), placeholder="08xxxxxxxxxx")
+        al = st.text_input("Label Alamat", value=cust.get("address_label", ""), placeholder="Contoh: Kost Mawar")
+        af = st.text_area("Alamat Lengkap", value=cust.get("address_full", ""), placeholder="Alamat lengkap pengiriman")
         if st.form_submit_button("Simpan Perubahan", type="primary"):
-            cust.update({"name": nm, "phone": ph, "address_label": al, "address_full": af})
+            cust.update({"name": nm.strip(), "phone": ph.strip(), "address_label": al.strip(), "address_full": af.strip()})
+            if cust["email"] in st.session_state.customers:
+                st.session_state.customers[cust["email"]].update(cust)
             st.toast("Profil diperbarui!")
             st.rerun()
 
@@ -1622,9 +1312,56 @@ def cust_profile():
 # ==============================================================================
 # BAGIAN B: ANTARMUKA MITRA KATERING
 # ==============================================================================
+def render_partner_onboarding():
+    cust = st.session_state.active_customer or {"name": "", "email": "", "phone": ""}
+    st.markdown("## 👨‍🍳 Aktivasi Dapur Mitra Katering")
+    st.info("Akun Anda belum memiliki profil dapur mitra. Lengkapi data berikut untuk mulai membuka katering.")
+    with st.form("onboard_partner_form"):
+        p_store = st.text_input("Nama Katering / Dapur", placeholder="Nama usaha katering")
+        p_owner = st.text_input("Nama Pemilik / PIC", value=cust.get("name", ""))
+        p_phone = st.text_input("Nomor WhatsApp Dapur", value=cust.get("phone", ""), placeholder="08xxxxxxxxxx")
+        p_loc = st.text_input("Alamat Dapur", placeholder="Alamat lengkap dapur")
+        p_bank = st.selectbox("Rekening / E-Wallet Payout", ["BCA", "Mandiri", "BRI", "BNI", "GoPay", "OVO", "DANA"])
+        p_acc = st.text_input("Nomor Rekening / No. HP & Atas Nama", placeholder="Nomor rekening a.n. Nama")
+        if st.form_submit_button("Buat Profil Dapur Mitra", type="primary", use_container_width=True):
+            if not p_store.strip():
+                st.error("Nama katering wajib diisi.")
+            else:
+                new_id = max(st.session_state.partners.keys(), default=0) + 1
+                st.session_state.partners[new_id] = {
+                    "id": new_id,
+                    "name": p_store.strip(),
+                    "owner": p_owner.strip() or "Mitra DapurKos",
+                    "email": cust.get("email", f"mitra{new_id}@dapurkos.id"),
+                    "phone": p_phone.strip(),
+                    "password_hash": "",
+                    "provider": "email",
+                    "rating": 0.0,
+                    "reviews_count": 0,
+                    "distance": 1.0,
+                    "halal": True,
+                    "img": DEFAULT_COVER_IMG,
+                    "loc": p_loc.strip(),
+                    "max_radius": 5,
+                    "is_open": True,
+                    "desc": "",
+                    "badges": [],
+                    "balance_available": 0,
+                    "balance_escrow": 0,
+                    "bank_name": p_bank,
+                    "bank_account": p_acc.strip(),
+                    "menus": [],
+                }
+                st.session_state.active_partner_id = new_id
+                st.rerun()
+
+
 def render_mitra_nav():
     pid = st.session_state.active_partner_id
     partner = get_partner(pid)
+    if not partner:
+        return
+
     p_orders = [o for o in st.session_state.orders if o["partner_id"] == pid]
     baru_cnt = len([o for o in p_orders if o["status"] == "Baru"])
     aktif_cnt = len([o for o in p_orders if o["status"] == "Aktif"])
@@ -1655,6 +1392,10 @@ def render_mitra_nav():
 def mitra_dashboard():
     pid = st.session_state.active_partner_id
     partner = get_partner(pid)
+    if not partner:
+        render_partner_onboarding()
+        return
+
     p_orders = [o for o in st.session_state.orders if o["partner_id"] == pid]
     aktif = [o for o in p_orders if o["status"] == "Aktif"]
     baru = [o for o in p_orders if o["status"] == "Baru"]
@@ -1670,7 +1411,7 @@ def mitra_dashboard():
     )
     k2.markdown(
         f'<div class="kpi-card"><div class="kpi-title">Langganan Aktif</div>'
-        f'<div class="kpi-value">{len(aktif)} Pelanggan</div><div class="kpi-sub">+{len(baru)} pesanan lunas baru</div></div>',
+        f'<div class="kpi-value">{len(aktif)} Pelanggan</div><div class="kpi-sub">{len(baru)} pesanan baru</div></div>',
         unsafe_allow_html=True,
     )
     k3.markdown(
@@ -1705,8 +1446,13 @@ def mitra_dashboard():
                 )
 
     with right:
-        st.markdown("### 📈 Tren Porsi Mingguan")
-        df = pd.DataFrame({"Hari": ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"], "Porsi": [18, 22, 20, 25, 24, 19, 15]}).set_index("Hari")
+        st.markdown("### 📈 Rekap Porsi per Kloter")
+        slot_counts = [
+            len([o for o in aktif if o["delivery_slot"] == "06:00 - 08:00 WIB"]),
+            len([o for o in aktif if o["delivery_slot"] == "11:00 - 13:00 WIB"]),
+            len([o for o in aktif if o["delivery_slot"] == "17:00 - 19:00 WIB"]),
+        ]
+        df = pd.DataFrame({"Kloter": ["Pagi", "Siang", "Sore"], "Porsi": slot_counts}).set_index("Kloter")
         st.bar_chart(df, color="#15421F", height=240)
         if baru:
             st.warning(f"🔔 Ada **{len(baru)} pesanan baru** dari pembeli menunggu konfirmasi!")
@@ -1715,6 +1461,10 @@ def mitra_dashboard():
 def mitra_orders():
     pid = st.session_state.active_partner_id
     partner = get_partner(pid)
+    if not partner:
+        render_partner_onboarding()
+        return
+
     p_orders = [o for o in st.session_state.orders if o["partner_id"] == pid]
     baru = [o for o in p_orders if o["status"] == "Baru"]
     aktif = [o for o in p_orders if o["status"] == "Aktif"]
@@ -1788,6 +1538,8 @@ def mitra_orders():
                         st.rerun()
 
     with t3:
+        if not selesai:
+            st.info("Belum ada riwayat pesanan selesai.")
         for o in selesai:
             with st.container(border=True):
                 st.markdown(f"**{o['order_id']}** · ✅ Selesai · **{o['menu_name']}** ({o['customer_name']})")
@@ -1795,33 +1547,38 @@ def mitra_orders():
 
 def mitra_menus():
     partner = get_partner(st.session_state.active_partner_id)
+    if not partner:
+        render_partner_onboarding()
+        return
+
     st.markdown("## 🍱 Kelola Paket Menu")
 
     with st.expander("➕ Tambah Paket Menu Baru", expanded=len(partner["menus"]) == 0):
         with st.form("m_add_menu", clear_on_submit=True):
             fc1, fc2 = st.columns(2)
-            m_name = fc1.text_input("Nama Paket", placeholder="Paket High Protein C")
-            m_price = fc1.number_input("Harga/Hari (Rp)", 10000, 200000, 30000, 1000)
-            m_tags = fc1.multiselect("Kategori Diet", DIET_TAGS, default=["High Protein"])
-            m_img = fc2.text_input("URL Foto", value="https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=600&h=400&fit=crop")
+            m_name = fc1.text_input("Nama Paket", placeholder="Contoh: Paket Ayam Panggang")
+            m_price = fc1.number_input("Harga/Hari (Rp)", 10000, 250000, 25000, 1000)
+            m_tags = fc1.multiselect("Kategori Diet", DIET_TAGS)
+            m_img = fc2.text_input("URL Foto Menu", placeholder="https://...")
             m_all = fc2.multiselect("Bebas Alergen", ALLERGEN_TAGS)
-            m_desc = st.text_area("Deskripsi Menu")
+            m_desc = st.text_area("Deskripsi Menu", placeholder="Komposisi lauk, nasi, sayur, dll.")
             nc1, nc2, nc3, nc4 = st.columns(4)
-            cal = nc1.number_input("Kalori", 100, 1500, 450, 10)
-            pro = nc2.number_input("Protein (g)", 1, 150, 30, 1)
-            crb = nc3.number_input("Karbo (g)", 1, 200, 40, 1)
-            fat = nc4.number_input("Lemak (g)", 1, 100, 15, 1)
+            cal = nc1.number_input("Kalori", 50, 2000, 400, 10)
+            pro = nc2.number_input("Protein (g)", 1, 200, 25, 1)
+            crb = nc3.number_input("Karbo (g)", 1, 300, 40, 1)
+            fat = nc4.number_input("Lemak (g)", 1, 150, 12, 1)
             if st.form_submit_button("Simpan Paket Menu", type="primary"):
                 if m_name.strip() and m_desc.strip():
                     nid = max([m["id"] for m in partner["menus"]], default=100) + 1
+                    chosen_tags = m_tags or ["High Protein"]
                     partner["menus"].append(
                         {
                             "id": nid,
                             "name": m_name.strip(),
                             "desc": m_desc.strip(),
                             "price": int(m_price),
-                            "img": m_img.strip(),
-                            "tags": m_tags or ["High Protein"],
+                            "img": m_img.strip() or DEFAULT_COVER_IMG,
+                            "tags": chosen_tags,
                             "allergens": m_all,
                             "cal": int(cal),
                             "protein": int(pro),
@@ -1830,13 +1587,23 @@ def mitra_menus():
                             "available": True,
                         }
                     )
-                    st.toast("Paket menu ditambahkan & langsung tampil di halaman Pembeli!")
+                    # Sinkronkan badge katering berdasarkan tag menu yang ditambahkan
+                    all_partner_tags = set(partner.get("badges", []))
+                    all_partner_tags.update(chosen_tags)
+                    partner["badges"] = list(all_partner_tags)
+
+                    st.toast("Paket menu ditambahkan!")
                     st.rerun()
+                else:
+                    st.error("Nama paket dan deskripsi wajib diisi.")
+
+    if not partner["menus"]:
+        st.info("Belum ada paket menu. Tambahkan paket menu pertama Anda di atas.")
 
     for idx, m in enumerate(partner["menus"]):
         with st.container(border=True):
             c1, c2, c3 = st.columns([1.2, 2.8, 1.2])
-            c1.image(m["img"], use_container_width=True)
+            c1.image(m.get("img") or DEFAULT_COVER_IMG, use_container_width=True)
             c2.markdown(f"**{m['name']}** — {format_rupiah(m['price'])}/hari")
             c2.caption(m["desc"])
             if c3.button("Nonaktifkan" if m["available"] else "Aktifkan", key=f"mtog_{m['id']}", use_container_width=True):
@@ -1849,10 +1616,14 @@ def mitra_menus():
 
 def mitra_reviews():
     partner = get_partner(st.session_state.active_partner_id)
+    if not partner:
+        render_partner_onboarding()
+        return
+
     st.markdown("## ⭐ Ulasan Pelanggan")
     revs = [r for r in st.session_state.reviews if r["partner_id"] == partner["id"]]
     if not revs:
-        st.info("Belum ada ulasan.")
+        st.info("Belum ada ulasan dari pelanggan.")
     for r in revs:
         with st.container(border=True):
             st.markdown(f"**{r['customer']}** · {r['menu']} · {'⭐' * r['rating']}")
@@ -1870,6 +1641,10 @@ def mitra_reviews():
 
 def mitra_finance():
     partner = get_partner(st.session_state.active_partner_id)
+    if not partner:
+        render_partner_onboarding()
+        return
+
     st.markdown("## 💰 Keuangan & Pencairan Dana")
     f1, f2 = st.columns(2)
     f1.markdown(
@@ -1885,32 +1660,43 @@ def mitra_finance():
 
     with st.container(border=True):
         st.markdown("### 🏦 Tarik Saldo ke Rekening / E-Wallet")
-        c1, c2, c3 = st.columns([1.2, 1.5, 1.3])
-        dest_ch = c1.selectbox("Tujuan", ["BCA", "Mandiri", "BRI", "BNI", "GoPay", "OVO", "DANA"])
-        dest_acc = c2.text_input("Nomor Rekening / E-Wallet", value=partner["bank_account"])
-        max_w = max(50000, partner["balance_available"])
-        wd_amt = c3.number_input("Nominal (Rp)", 50000, max_w, min(500000, max_w), 50000)
-        if st.button("💸 Cairkan Dana", type="primary", use_container_width=True):
-            if partner["balance_available"] >= wd_amt:
-                partner["balance_available"] -= int(wd_amt)
-                st.session_state.payouts.insert(
-                    0,
-                    {
-                        "partner_id": partner["id"],
-                        "date": datetime.now().strftime("%d %b %Y"),
-                        "ref": f"WD-{random.randint(100000, 999999)}",
-                        "dest": f"{dest_ch} • {dest_acc}",
-                        "amount": int(wd_amt),
-                        "status": "Berhasil",
-                    },
-                )
-                st.toast("Pencairan dana berhasil diproses!")
-                st.rerun()
-            else:
-                st.error("Saldo siap tarik tidak mencukupi.")
+        if partner["balance_available"] < 50000:
+            st.info(
+                f"Saldo siap tarik saat ini **{format_rupiah(partner['balance_available'])}**. "
+                "Minimal pencairan dana adalah Rp50.000."
+            )
+        else:
+            c1, c2, c3 = st.columns([1.2, 1.5, 1.3])
+            bank_opts = ["BCA", "Mandiri", "BRI", "BNI", "GoPay", "OVO", "DANA"]
+            def_b = bank_opts.index(partner["bank_name"]) if partner["bank_name"] in bank_opts else 0
+            dest_ch = c1.selectbox("Tujuan", bank_opts, index=def_b)
+            dest_acc = c2.text_input("Nomor Rekening / E-Wallet", value=partner["bank_account"])
+            avail = int(partner["balance_available"])
+            wd_amt = c3.number_input("Nominal (Rp)", min_value=50000, max_value=avail, value=min(500000, avail), step=10000)
+            if st.button("💸 Cairkan Dana", type="primary", use_container_width=True):
+                if not dest_acc.strip():
+                    st.error("Masukkan nomor rekening atau akun e-wallet tujuan.")
+                elif partner["balance_available"] >= wd_amt:
+                    partner["balance_available"] -= int(wd_amt)
+                    st.session_state.payouts.insert(
+                        0,
+                        {
+                            "partner_id": partner["id"],
+                            "date": datetime.now().strftime("%d %b %Y"),
+                            "ref": f"WD-{random.randint(100000, 999999)}",
+                            "dest": f"{dest_ch} • {dest_acc.strip()}",
+                            "amount": int(wd_amt),
+                            "status": "Berhasil",
+                        },
+                    )
+                    st.toast("Pencairan dana berhasil diproses!")
+                    st.rerun()
 
+    st.markdown("### 📜 Riwayat Pencairan Dana")
     my_wd = [p for p in st.session_state.payouts if p["partner_id"] == partner["id"]]
-    if my_wd:
+    if not my_wd:
+        st.info("Belum ada riwayat pencairan dana.")
+    else:
         df = pd.DataFrame(my_wd)[["date", "ref", "dest", "amount", "status"]]
         df["amount"] = df["amount"].apply(format_rupiah)
         df.columns = ["Tanggal", "Referensi", "Tujuan", "Nominal", "Status"]
@@ -1919,15 +1705,31 @@ def mitra_finance():
 
 def mitra_settings():
     partner = get_partner(st.session_state.active_partner_id)
+    if not partner:
+        render_partner_onboarding()
+        return
+
     st.markdown("## ⚙️ Profil & Pengaturan Toko")
     with st.form("m_set_form"):
         nm = st.text_input("Nama Katering", value=partner["name"])
         ow = st.text_input("Nama Pemilik", value=partner["owner"])
+        ph = st.text_input("Nomor WhatsApp Dapur", value=partner.get("phone", ""))
         op = st.toggle("Toko Buka Menerima Pesanan", value=partner["is_open"])
         lc = st.text_input("Alamat Dapur", value=partner["loc"])
+        img_url = st.text_input("URL Foto Sampul Dapur", value=partner.get("img", ""))
         ds = st.text_area("Deskripsi Katering", value=partner["desc"])
         if st.form_submit_button("Simpan Pengaturan", type="primary"):
-            partner.update({"name": nm, "owner": ow, "is_open": op, "loc": lc, "desc": ds})
+            partner.update(
+                {
+                    "name": nm.strip(),
+                    "owner": ow.strip(),
+                    "phone": ph.strip(),
+                    "is_open": op,
+                    "loc": lc.strip(),
+                    "img": img_url.strip() or DEFAULT_COVER_IMG,
+                    "desc": ds.strip(),
+                }
+            )
             st.toast("Pengaturan toko disimpan!")
             st.rerun()
 
