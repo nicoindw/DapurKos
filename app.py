@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import math
 import random
 import urllib.parse
 from datetime import datetime, timedelta
@@ -16,6 +17,75 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="collapsed",
 )
+
+# ==========================================
+# GEOLOCATION, PETA & GOOGLE MAPS NAVIGASI (100% GRATIS)
+# ==========================================
+DEFAULT_COORDS = (-7.0507, 110.3924)  # Titik tengah default (Semarang / Kampus)
+
+
+def geocode_address_free(address: str):
+    """Mengubah teks alamat menjadi koordinat (lat, lon) via OpenStreetMap Nominatim (Gratis)."""
+    if not address or not address.strip():
+        return None
+    try:
+        resp = requests.get(
+            "https://nominatim.openstreetmap.org/search",
+            params={"q": address.strip(), "format": "json", "limit": 1, "countrycodes": "id"},
+            headers={"User-Agent": "DapurKosID-App/1.0"},
+            timeout=8,
+        )
+        data = resp.json()
+        if data:
+            return (float(data[0]["lat"]), float(data[0]["lon"]))
+    except Exception:
+        pass
+    return None
+
+
+def calculate_distance_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Menghitung jarak tempuh antar dua titik (Haversine * faktor jalan raya 1.25)."""
+    r = 6371.0
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
+    straight_km = 2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+    road_km = max(0.2, straight_km * 1.25)
+    return round(road_km, 1)
+
+
+def compute_shipping_fee(distance_km: float) -> int:
+    """Ongkos kirim dinamis per hari berdasarkan jarak dapur ke kos pembeli."""
+    if distance_km <= 2.0:
+        return 3000
+    extra_km = math.ceil(distance_km - 2.0)
+    return 3000 + (extra_km * 1500)
+
+
+def build_gmaps_pin_url(lat: float, lon: float) -> str:
+    return f"https://www.google.com/maps/search/?api=1&query={lat},{lon}"
+
+
+def build_gmaps_route_url(origin_lat: float, origin_lon: float, dest_lat: float, dest_lon: float) -> str:
+    return (
+        f"https://www.google.com/maps/dir/?api=1"
+        f"&origin={origin_lat},{origin_lon}"
+        f"&destination={dest_lat},{dest_lon}"
+        f"&travelmode=two-wheeler"
+    )
+
+
+def get_partner_distance_to_customer(partner: dict) -> float:
+    cust = st.session_state.active_customer
+    if not cust:
+        return 1.0
+    c_lat = cust.get("lat", DEFAULT_COORDS[0])
+    c_lon = cust.get("lon", DEFAULT_COORDS[1])
+    p_lat = partner.get("lat", DEFAULT_COORDS[0])
+    p_lon = partner.get("lon", DEFAULT_COORDS[1])
+    return calculate_distance_km(p_lat, p_lon, c_lat, c_lon)
+
 
 # ==========================================
 # SECURITY & OAUTH 2.0 GOOGLE HELPERS
@@ -277,9 +347,9 @@ def init_state():
         "filter_nut_free": False,
         "filter_gluten_free": False,
         "filter_halal": False,
-        "filter_rating": 1.0,
-        "filter_price": 100000,
-        "filter_dist": 15,
+        "filter_rating": 0.0,
+        "filter_price": 150000,
+        "filter_dist": 20,
         "orders": [],
         "reviews": [],
         "payouts": [],
@@ -304,6 +374,8 @@ def login_as_customer(email: str, name: str, provider: str = "email"):
             "provider": provider,
             "address_label": "Kost Saya",
             "address_full": "",
+            "lat": DEFAULT_COORDS[0],
+            "lon": DEFAULT_COORDS[1],
             "payment_default": "GoPay",
             "diet_pref": [],
         }
@@ -334,10 +406,11 @@ def login_as_partner(email: str, name: str, provider: str = "email"):
             "provider": provider,
             "rating": 0.0,
             "reviews_count": 0,
-            "distance": 1.0,
             "halal": True,
             "img": DEFAULT_COVER_IMG,
             "loc": "",
+            "lat": DEFAULT_COORDS[0],
+            "lon": DEFAULT_COORDS[1],
             "max_radius": 5,
             "is_open": True,
             "desc": "",
@@ -410,19 +483,6 @@ st.markdown(
     font-weight: 700;
     margin-left: 8px;
 }
-.promo-box {
-    border-radius: 14px;
-    padding: 18px;
-    color: white;
-    min-height: 140px;
-    box-shadow: 0 3px 10px rgba(0,0,0,0.08);
-}
-.promo-green { background: linear-gradient(135deg, #15421F, #2E7D32); }
-.promo-orange { background: linear-gradient(135deg, #E65100, #F57C00); }
-.promo-blue { background: linear-gradient(135deg, #1565C0, #42A5F5); }
-.promo-box h4 { margin: 0 0 6px 0; color: white; font-size: 1.05rem; font-weight: 700; }
-.promo-box p { margin: 0; font-size: 0.83rem; opacity: 0.92; }
-
 .badge-pill {
     display: inline-block;
     padding: 3px 10px;
@@ -545,6 +605,13 @@ def recalculate_partner_rating(partner_id: int):
     p["rating"] = round(sum(p_revs) / len(p_revs), 1) if p_revs else 0.0
 
 
+def render_map_pin(lat: float, lon: float, label: str):
+    """Menampilkan peta interaktif gratis beserta link titik Google Maps."""
+    df_pin = pd.DataFrame([{"lat": float(lat), "lon": float(lon)}])
+    st.map(df_pin, latitude="lat", longitude="lon", zoom=15, height=220)
+    st.caption(f"📍 **{label}** (`{lat:.5f}, {lon:.5f}`) — [Buka Titik di Google Maps ↗]({build_gmaps_pin_url(lat, lon)})")
+
+
 # ==========================================
 # HALAMAN LOGIN & DAFTAR TERPADU (PEMBELI / MITRA)
 # ==========================================
@@ -569,7 +636,6 @@ def render_unified_auth():
 
     _, center, _ = st.columns([0.5, 2.4, 0.5])
     with center:
-        # 1. Pemilih Peran
         st.markdown("#### 1️⃣ Pilih Peran Akun")
         role_choice = st.radio(
             "Masuk sebagai:",
@@ -579,7 +645,6 @@ def render_unified_auth():
         )
         selected_role = "mitra" if "Mitra" in role_choice else "pembeli"
 
-        # 2. Sign in with Google (OAuth 2.0)
         with st.container(border=True):
             st.markdown("#### 2️⃣ Masuk dengan Akun Google")
             g_cfg = get_google_oauth_config()
@@ -594,7 +659,6 @@ def render_unified_auth():
             else:
                 st.info("Kredensial Google OAuth 2.0 belum dikonfigurasi pada server.")
 
-        # 3. Login & Daftar Akun Manual
         tab_in, tab_up = st.tabs(["🔑 Masuk dengan Email & Sandi", "📝 Daftar Akun Baru"])
 
         with tab_in:
@@ -635,7 +699,7 @@ def render_unified_auth():
                     c_email = st.text_input("Email", placeholder="nama@email.com")
                     c_phone = st.text_input("Nomor WhatsApp", placeholder="08xxxxxxxxxx")
                     c_addr_lbl = st.text_input("Nama Kost / Asrama", placeholder="Contoh: Kost Melati")
-                    c_addr_full = st.text_input("Alamat Lengkap", placeholder="Jalan, nomor, kelurahan, kota")
+                    c_addr_full = st.text_input("Alamat Lengkap Kos", placeholder="Jalan, nomor, kelurahan, kota")
                     c_pass = st.text_input("Buat Kata Sandi", type="password", placeholder="Minimal 6 karakter")
                     if st.form_submit_button("Daftar sebagai Pembeli", type="primary", use_container_width=True):
                         em = c_email.strip().lower()
@@ -644,14 +708,17 @@ def render_unified_auth():
                         elif em in st.session_state.customers:
                             st.error("Email sudah terdaftar.")
                         else:
+                            coords = geocode_address_free(c_addr_full) or DEFAULT_COORDS
                             st.session_state.customers[em] = {
                                 "name": c_name.strip(),
                                 "email": em,
                                 "phone": c_phone.strip(),
                                 "password_hash": hash_password(c_pass),
                                 "provider": "email",
-                                "address_label": c_addr_lbl.strip() or "Alamat Utama",
+                                "address_label": c_addr_lbl.strip() or "Kos Saya",
                                 "address_full": c_addr_full.strip(),
+                                "lat": coords[0],
+                                "lon": coords[1],
                                 "payment_default": "GoPay",
                                 "diet_pref": [],
                             }
@@ -663,7 +730,8 @@ def render_unified_auth():
                     p_owner = st.text_input("Nama Pemilik / PIC", placeholder="Nama lengkap pemilik")
                     p_email = st.text_input("Email Usaha", placeholder="usaha@email.com")
                     p_phone = st.text_input("Nomor WhatsApp Dapur", placeholder="08xxxxxxxxxx")
-                    p_loc = st.text_input("Alamat Dapur", placeholder="Alamat lengkap dapur")
+                    p_loc = st.text_input("Alamat Lengkap Dapur", placeholder="Jalan, nomor, kelurahan, kota")
+                    p_rad = st.number_input("Radius Maksimal Pengantaran (km)", 1, 25, 5, 1)
                     p_bank = st.selectbox("Rekening / E-Wallet Payout", ["BCA", "Mandiri", "BRI", "BNI", "GoPay", "OVO", "DANA"])
                     p_acc = st.text_input("Nomor Rekening / No. HP & Atas Nama", placeholder="Nomor rekening a.n. Nama")
                     p_pass = st.text_input("Buat Kata Sandi", type="password", placeholder="Minimal 6 karakter")
@@ -674,6 +742,7 @@ def render_unified_auth():
                         elif any(p["email"].lower() == em for p in st.session_state.partners.values()):
                             st.error("Email mitra sudah terdaftar.")
                         else:
+                            coords = geocode_address_free(p_loc) or DEFAULT_COORDS
                             new_id = max(st.session_state.partners.keys(), default=0) + 1
                             st.session_state.partners[new_id] = {
                                 "id": new_id,
@@ -685,11 +754,12 @@ def render_unified_auth():
                                 "provider": "email",
                                 "rating": 0.0,
                                 "reviews_count": 0,
-                                "distance": 1.0,
                                 "halal": True,
                                 "img": DEFAULT_COVER_IMG,
                                 "loc": p_loc.strip(),
-                                "max_radius": 5,
+                                "lat": coords[0],
+                                "lon": coords[1],
+                                "max_radius": int(p_rad),
                                 "is_open": True,
                                 "desc": "",
                                 "badges": [],
@@ -713,16 +783,16 @@ def render_unified_topbar():
     if is_mitra:
         partner = get_partner(st.session_state.active_partner_id)
         if partner:
-            loc_txt = partner["loc"] if partner["loc"] else "Alamat belum diatur"
+            loc_txt = partner["loc"] if partner["loc"] else "Alamat dapur belum diatur"
             title_line = f"🏪 {partner['name']} (PIC: {partner['owner']})"
-            sub_line = f"📍 {loc_txt} · ⭐ {partner['rating']} ({partner['reviews_count']} ulasan) · {'🟢 Buka' if partner['is_open'] else '🔴 Tutup'}"
+            sub_line = f"📍 {loc_txt} (Radius {partner['max_radius']} km) · ⭐ {partner['rating']} · {'🟢 Buka' if partner['is_open'] else '🔴 Tutup'}"
         else:
             title_line = "🏪 Akun Mitra Katering"
             sub_line = "Lengkapi profil dapur untuk mulai mengelola katering"
         role_label = "MODE MITRA KATERING"
     else:
         cust = st.session_state.active_customer or {"name": "Pengguna", "address_label": "", "address_full": ""}
-        addr_txt = f"{cust['address_label']}, {cust['address_full']}".strip(", ") or "Alamat pengiriman belum diatur"
+        addr_txt = f"{cust['address_label']}, {cust['address_full']}".strip(", ") or "Alamat kos belum diatur"
         title_line = f"👋 Halo, {cust['name']}"
         sub_line = f"📍 {addr_txt}"
         role_label = "MODE PEMBELI"
@@ -758,10 +828,7 @@ def render_unified_topbar():
                         (p for p in st.session_state.partners.values() if p["email"].lower() == cust["email"].lower()),
                         None,
                     )
-                    if existing_p:
-                        st.session_state.active_partner_id = existing_p["id"]
-                    else:
-                        st.session_state.active_partner_id = None
+                    st.session_state.active_partner_id = existing_p["id"] if existing_p else None
                 st.session_state.role = "mitra"
             st.rerun()
 
@@ -789,7 +856,7 @@ def render_customer_nav():
         ("cart", f"🛒 Keranjang ({len(st.session_state.cart)})"),
         ("orders", f"📦 Pesanan ({len(my_active_orders)})"),
         ("favorites", f"❤️ Favorit ({len(valid_favs)})"),
-        ("profile", "👤 Profil"),
+        ("profile", "👤 Profil & Alamat Kos"),
     ]
     cols = st.columns(len(nav_items))
     for idx, (key, label) in enumerate(nav_items):
@@ -809,15 +876,21 @@ def render_customer_nav():
 def render_catering_card(p: dict, prefix: str):
     is_fav = p["id"] in st.session_state.favorites
     min_price = get_partner_min_price(p)
+    dist_km = get_partner_distance_to_customer(p)
+    in_range = dist_km <= p.get("max_radius", 5)
+
     with st.container(border=True):
         st.image(p.get("img") or DEFAULT_COVER_IMG, use_container_width=True)
         badges_html = "".join(f'<span class="badge-pill">{b}</span>' for b in p.get("badges", []))
         if not p.get("is_open", True):
             badges_html += '<span class="badge-red">Tutup Sementara</span>'
+        if not in_range:
+            badges_html += f'<span class="badge-warn">Di Luar Radius ({p.get("max_radius", 5)} km)</span>'
         if badges_html:
             st.markdown(badges_html, unsafe_allow_html=True)
+
         st.markdown(f"**{p['name']}**")
-        st.caption(f"⭐ {p['rating']} ({p['reviews_count']} review) · 📍 {p['distance']} km")
+        st.caption(f"⭐ {p['rating']} ({p['reviews_count']} review) · 📍 **{dist_km} km** dari kos kamu")
         if min_price > 0:
             st.markdown(
                 f'<div class="price-tag">{format_rupiah(min_price)} <span style="font-size:0.78rem;color:#6c757d;font-weight:400;">/ hari</span></div>',
@@ -842,6 +915,10 @@ def render_catering_card(p: dict, prefix: str):
 
 
 def cust_home():
+    cust = st.session_state.active_customer
+    if cust and not cust.get("address_full"):
+        st.warning("📍 Alamat kos kamu belum diatur. Lengkapi di tab **Profil & Alamat Kos** agar jarak & ongkir dihitung akurat.")
+
     c1, c2 = st.columns([4, 1])
     with c1:
         q = st.text_input("Cari", placeholder="Cari catering, menu sehat, atau diet...", label_visibility="collapsed")
@@ -876,8 +953,8 @@ def cust_home():
             with cols[i % 2]:
                 render_catering_card(p, "pop")
 
-    st.markdown("### Terdekat dari Kamu 📍")
-    near_list = sorted(all_partners, key=lambda x: x.get("distance", 1.0))[:4]
+    st.markdown("### Terdekat dari Kos Kamu 📍")
+    near_list = sorted(all_partners, key=get_partner_distance_to_customer)[:4]
     if not near_list:
         st.info("Belum ada catering terdekat yang tersedia.")
     else:
@@ -909,7 +986,7 @@ def cust_filter():
         sc1, sc2, sc3 = st.columns(3)
         min_r = sc1.slider("Rating Minimum", 0.0, 5.0, float(st.session_state.filter_rating), 0.5)
         max_p = sc2.slider("Harga Maks/hari", 15000, 150000, int(st.session_state.filter_price), 5000)
-        max_d = sc3.slider("Jarak Maks (km)", 1, 20, int(st.session_state.filter_dist), 1)
+        max_d = sc3.slider("Jarak Maks dari Kos (km)", 1, 25, int(st.session_state.filter_dist), 1)
         st.session_state.filter_rating = min_r
         st.session_state.filter_price = max_p
         st.session_state.filter_dist = max_d
@@ -943,7 +1020,8 @@ def cust_filter():
             if not all(r in all_t for r in req_tags):
                 continue
         min_p = get_partner_min_price(p)
-        if (min_p > 0 and min_p > max_p) or p.get("rating", 0.0) < min_r or p.get("distance", 1.0) > max_d:
+        dist_km = get_partner_distance_to_customer(p)
+        if (min_p > 0 and min_p > max_p) or p.get("rating", 0.0) < min_r or dist_km > max_d:
             continue
         results.append(p)
 
@@ -968,15 +1046,18 @@ def cust_detail():
         st.session_state.cust_page = "home"
         st.rerun()
 
+    dist_km = get_partner_distance_to_customer(p)
     st.image(p.get("img") or DEFAULT_COVER_IMG, use_container_width=True)
     st.markdown(f"## {p['name']}")
-    st.markdown(f"⭐ **{p['rating']}** ({p['reviews_count']} review) · 📍 **{p['distance']} km** · {p['loc'] or 'Lokasi belum diisi'}")
+    st.markdown(
+        f"⭐ **{p['rating']}** ({p['reviews_count']} review) · 📍 **{dist_km} km** dari kos kamu · {p['loc'] or 'Lokasi belum diisi'}"
+    )
     if p.get("badges"):
         st.markdown("".join(f'<span class="badge-pill">{b}</span>' for b in p["badges"]), unsafe_allow_html=True)
     if p.get("desc"):
         st.write(p["desc"])
 
-    t_menu, t_rev, t_info = st.tabs(["🍱 Daftar Paket Menu", "⭐ Ulasan Pelanggan", "ℹ️ Info Dapur"])
+    t_menu, t_rev, t_map = st.tabs(["🍱 Daftar Paket Menu", "⭐ Ulasan Pelanggan", "🗺️ Lokasi & Rute Google Maps"])
     with t_menu:
         avail_menus = [m for m in p.get("menus", []) if m.get("available", True)]
         if not avail_menus:
@@ -1010,9 +1091,17 @@ def cust_detail():
                 if r.get("reply"):
                     st.success(f"**Balasan {p['name']}:** {r['reply']}")
 
-    with t_info:
+    with t_map:
+        p_lat = p.get("lat", DEFAULT_COORDS[0])
+        p_lon = p.get("lon", DEFAULT_COORDS[1])
         st.write(f"**Alamat Dapur:** {p['loc'] or 'Belum diisi'}")
-        st.write(f"**Kontak Dapur:** {p['phone'] or 'Belum diisi'}")
+        st.write(f"**Jarak ke Kos Kamu:** **{dist_km} km** (Maksimal jangkauan dapur: {p.get('max_radius', 5)} km)")
+        st.write(f"**Estimasi Ongkir:** **{format_rupiah(compute_shipping_fee(dist_km))} / hari**")
+        render_map_pin(p_lat, p_lon, p["name"])
+        cust = st.session_state.active_customer
+        if cust:
+            route_url = build_gmaps_route_url(p_lat, p_lon, cust.get("lat", DEFAULT_COORDS[0]), cust.get("lon", DEFAULT_COORDS[1]))
+            st.link_button("🗺️ Lihat Rute Dapur → Kos di Google Maps", url=route_url)
 
 
 def cust_menu_detail():
@@ -1066,20 +1155,36 @@ def cust_cart():
         st.info("Keranjang masih kosong.")
         return
 
+    cust = st.session_state.active_customer
+    total_ongkir = 0
+
     for idx, item in enumerate(st.session_state.cart):
+        dist_km = get_partner_distance_to_customer(item["partner"])
+        daily_fee = compute_shipping_fee(dist_km)
+        item_ongkir = daily_fee * item["duration"]["days"]
+        total_ongkir += item_ongkir
+
         with st.container(border=True):
             c1, c2, c3 = st.columns([1, 3, 1])
             c1.image(item["menu"].get("img") or DEFAULT_COVER_IMG, use_container_width=True)
             c2.markdown(f"**{item['menu']['name']}** ({item['partner']['name']})")
-            c2.caption(f"Durasi: {item['duration']['label']} · {format_rupiah(item['total'])}")
+            c2.caption(
+                f"Durasi: {item['duration']['label']} · Paket: {format_rupiah(item['total'])} · "
+                f"Jarak {dist_km} km (Ongkir {format_rupiah(item_ongkir)})"
+            )
             if c3.button("Hapus", key=f"del_ci_{idx}"):
                 st.session_state.cart.pop(idx)
                 st.rerun()
 
+    if cust:
+        with st.container(border=True):
+            st.markdown(f"**📍 Tujuan Pengantaran:** {cust.get('address_label', 'Kos')} — {cust.get('address_full') or 'Alamat belum diisi'}")
+            render_map_pin(cust.get("lat", DEFAULT_COORDS[0]), cust.get("lon", DEFAULT_COORDS[1]), cust.get("address_label", "Titik Kos"))
+
     jc1, jc2 = st.columns(2)
     start_dt = jc1.date_input("Tanggal Mulai", value=datetime.now().date() + timedelta(days=1))
     slot = jc2.selectbox("Jam Pengiriman", ["06:00 - 08:00 WIB", "11:00 - 13:00 WIB", "17:00 - 19:00 WIB"])
-    notes = st.text_input("Catatan untuk Dapur", placeholder="Contoh: Tanpa sambal, titip di pos satpam...")
+    notes = st.text_input("Catatan untuk Dapur & Kurir", placeholder="Contoh: Tanpa sambal, titip di rak sepatu depan kamar 4...")
 
     st.markdown("### 💳 Metode Pembayaran")
     ch_names = list(PAYMENT_CHANNELS.keys())
@@ -1087,17 +1192,15 @@ def cust_cart():
     st.caption(f"ℹ️ {PAYMENT_CHANNELS[sel_ch]['desc']}")
 
     subtotal = sum(x["total"] for x in st.session_state.cart)
-    ongkir = 5000
-    grand_total = subtotal + ongkir
+    grand_total = subtotal + total_ongkir
 
     with st.container(border=True):
-        st.write(f"Subtotal: **{format_rupiah(subtotal)}** | Ongkir: **{format_rupiah(ongkir)}**")
+        st.write(f"Subtotal Paket: **{format_rupiah(subtotal)}** | Total Ongkir Jarak: **{format_rupiah(total_ongkir)}**")
         st.markdown(f"### Total Pembayaran: {format_rupiah(grand_total)}")
 
     if st.button("💳 Lanjut ke Pembayaran", type="primary", use_container_width=True):
-        cust = st.session_state.active_customer
         if not cust or not cust.get("address_full"):
-            st.warning("Lengkapi alamat pengiriman pada menu Profil terlebih dahulu sebelum checkout.")
+            st.warning("Lengkapi alamat kos kamu pada menu **Profil & Alamat Kos** terlebih dahulu sebelum checkout.")
             return
 
         oid = f"DK-{datetime.now().strftime('%Y%m%d')}-{random.randint(1000, 9999)}"
@@ -1105,7 +1208,7 @@ def cust_cart():
             {"id": str(x["menu"]["id"]), "price": int(x["total"]), "quantity": 1, "name": x["menu"]["name"][:45]}
             for x in st.session_state.cart
         ]
-        snap_items.append({"id": "ONGKIR", "price": ongkir, "quantity": 1, "name": "Ongkos Kirim"})
+        snap_items.append({"id": "ONGKIR", "price": int(total_ongkir), "quantity": 1, "name": "Ongkos Kirim Jarak"})
 
         gw = create_midtrans_transaction(
             order_id=oid,
@@ -1134,6 +1237,8 @@ def finalize_customer_payment(pending: dict):
     cust = st.session_state.active_customer
     for idx, item in enumerate(pending["cart_snapshot"]):
         partner = item["partner"]
+        dist_km = get_partner_distance_to_customer(partner)
+        item_ongkir = compute_shipping_fee(dist_km) * item["duration"]["days"]
         new_order = {
             "order_id": f"#{pending['order_id']}-{idx + 1}",
             "partner_id": partner["id"],
@@ -1144,12 +1249,15 @@ def finalize_customer_payment(pending: dict):
             "customer_name": cust["name"],
             "customer_phone": cust.get("phone") or "-",
             "address": f"{cust['address_label']}, {cust['address_full']}",
+            "dest_lat": cust.get("lat", DEFAULT_COORDS[0]),
+            "dest_lon": cust.get("lon", DEFAULT_COORDS[1]),
+            "distance_km": dist_km,
             "duration_days": item["duration"]["days"],
             "current_day": 0,
             "delivery_slot": pending["delivery_slot"],
             "start_date": pending["start_date"],
             "notes": pending["notes"],
-            "total": item["total"],
+            "total": item["total"] + item_ongkir,
             "payment_method": pending["channel"],
             "payment_status": "Lunas (Terverifikasi)",
             "status": "Baru",
@@ -1224,7 +1332,7 @@ def cust_orders():
                 c1, c2 = st.columns([1, 4])
                 c1.image(o.get("img") or DEFAULT_COVER_IMG, use_container_width=True)
                 c2.markdown(f"**{o['menu_name']}** — {o['catering_name']}")
-                c2.caption(f"Mulai {o['start_date']} ({o['delivery_slot']}) · Total: {format_rupiah(o['total'])}")
+                c2.caption(f"Mulai {o['start_date']} ({o['delivery_slot']}) · Jarak {o.get('distance_km', 1.0)} km · Total: {format_rupiah(o['total'])}")
 
     with t2:
         if not riwayat:
@@ -1295,18 +1403,40 @@ def cust_profile():
     cust = st.session_state.active_customer
     if not cust:
         return
-    st.markdown("## 👤 Profil Pengguna")
+    st.markdown("## 👤 Profil & Titik Alamat Kos")
     with st.form("cust_prof_form"):
         nm = st.text_input("Nama Lengkap", value=cust["name"])
         ph = st.text_input("Nomor WhatsApp", value=cust.get("phone", ""), placeholder="08xxxxxxxxxx")
-        al = st.text_input("Label Alamat", value=cust.get("address_label", ""), placeholder="Contoh: Kost Mawar")
-        af = st.text_area("Alamat Lengkap", value=cust.get("address_full", ""), placeholder="Alamat lengkap pengiriman")
-        if st.form_submit_button("Simpan Perubahan", type="primary"):
-            cust.update({"name": nm.strip(), "phone": ph.strip(), "address_label": al.strip(), "address_full": af.strip()})
+        al = st.text_input("Nama Kos / Gedung", value=cust.get("address_label", ""), placeholder="Contoh: Kost Putri Melati Kamar 5")
+        af = st.text_area("Alamat Lengkap Kos", value=cust.get("address_full", ""), placeholder="Contoh: Jl. Taman Siswa Sekaran, Gunungpati, Semarang")
+        find_pin = st.checkbox("Cari koordinat otomatis dari alamat teks di atas saat menyimpan", value=True)
+        cc1, cc2 = st.columns(2)
+        lat_in = cc1.number_input("Latitude Titik Kos", value=float(cust.get("lat", DEFAULT_COORDS[0])), format="%.6f")
+        lon_in = cc2.number_input("Longitude Titik Kos", value=float(cust.get("lon", DEFAULT_COORDS[1])), format="%.6f")
+
+        if st.form_submit_button("Simpan Profil & Lokasi Kos", type="primary"):
+            new_lat, new_lon = lat_in, lon_in
+            if find_pin and af.strip():
+                found_coords = geocode_address_free(af.strip())
+                if found_coords:
+                    new_lat, new_lon = found_coords
+            cust.update(
+                {
+                    "name": nm.strip(),
+                    "phone": ph.strip(),
+                    "address_label": al.strip(),
+                    "address_full": af.strip(),
+                    "lat": float(new_lat),
+                    "lon": float(new_lon),
+                }
+            )
             if cust["email"] in st.session_state.customers:
                 st.session_state.customers[cust["email"]].update(cust)
-            st.toast("Profil diperbarui!")
+            st.toast("Profil & titik peta kos berhasil diperbarui!")
             st.rerun()
+
+    st.markdown("### 🗺️ Pratinjau Titik Pengantaran Kos Kamu")
+    render_map_pin(cust.get("lat", DEFAULT_COORDS[0]), cust.get("lon", DEFAULT_COORDS[1]), cust.get("address_label") or "Titik Kos")
 
 
 # ==============================================================================
@@ -1320,13 +1450,15 @@ def render_partner_onboarding():
         p_store = st.text_input("Nama Katering / Dapur", placeholder="Nama usaha katering")
         p_owner = st.text_input("Nama Pemilik / PIC", value=cust.get("name", ""))
         p_phone = st.text_input("Nomor WhatsApp Dapur", value=cust.get("phone", ""), placeholder="08xxxxxxxxxx")
-        p_loc = st.text_input("Alamat Dapur", placeholder="Alamat lengkap dapur")
+        p_loc = st.text_input("Alamat Lengkap Dapur", placeholder="Contoh: Jl. Kalimasada Sekaran, Gunungpati, Semarang")
+        p_rad = st.number_input("Radius Maksimal Pengantaran (km)", 1, 25, 5, 1)
         p_bank = st.selectbox("Rekening / E-Wallet Payout", ["BCA", "Mandiri", "BRI", "BNI", "GoPay", "OVO", "DANA"])
         p_acc = st.text_input("Nomor Rekening / No. HP & Atas Nama", placeholder="Nomor rekening a.n. Nama")
         if st.form_submit_button("Buat Profil Dapur Mitra", type="primary", use_container_width=True):
             if not p_store.strip():
                 st.error("Nama katering wajib diisi.")
             else:
+                coords = geocode_address_free(p_loc) or DEFAULT_COORDS
                 new_id = max(st.session_state.partners.keys(), default=0) + 1
                 st.session_state.partners[new_id] = {
                     "id": new_id,
@@ -1338,11 +1470,12 @@ def render_partner_onboarding():
                     "provider": "email",
                     "rating": 0.0,
                     "reviews_count": 0,
-                    "distance": 1.0,
                     "halal": True,
                     "img": DEFAULT_COVER_IMG,
                     "loc": p_loc.strip(),
-                    "max_radius": 5,
+                    "lat": coords[0],
+                    "lon": coords[1],
+                    "max_radius": int(p_rad),
                     "is_open": True,
                     "desc": "",
                     "badges": [],
@@ -1373,7 +1506,7 @@ def render_mitra_nav():
         ("menus", f"🍱 Kelola Menu ({len(partner['menus'])})"),
         ("reviews", f"⭐ Ulasan ({unrep_cnt})"),
         ("finance", "💰 Keuangan & Payout"),
-        ("settings", "⚙️ Profil Toko"),
+        ("settings", "⚙️ Profil & Lokasi Dapur"),
     ]
     cols = st.columns(len(nav_items))
     for idx, (key, label) in enumerate(nav_items):
@@ -1470,7 +1603,10 @@ def mitra_orders():
     aktif = [o for o in p_orders if o["status"] == "Aktif"]
     selesai = [o for o in p_orders if o["status"] == "Selesai"]
 
-    st.markdown("## 📦 Manajemen Pesanan Masuk & Langganan")
+    p_lat = partner.get("lat", DEFAULT_COORDS[0])
+    p_lon = partner.get("lon", DEFAULT_COORDS[1])
+
+    st.markdown("## 📦 Manajemen Pesanan Masuk & Rute Kurir")
     t1, t2, t3 = st.tabs([f"🆕 Perlu Konfirmasi ({len(baru)})", f"🚚 Aktif ({len(aktif)})", f"✅ Selesai ({len(selesai)})"])
 
     with t1:
@@ -1486,8 +1622,10 @@ def mitra_orders():
                         unsafe_allow_html=True,
                     )
                     st.markdown(f"#### {o['menu_name']} ({o['duration_days']} Hari)")
-                    st.write(f"👤 **{o['customer_name']}** (`{o['customer_phone']}`) · 📍 {o['address']}")
+                    st.write(f"👤 **{o['customer_name']}** (`{o['customer_phone']}`) · 📍 {o['address']} (**{o.get('distance_km', 1.0)} km**)")
                     st.caption(f"Mulai {o['start_date']} ({o['delivery_slot']}) · Catatan: {o['notes']}")
+                    route_url = build_gmaps_route_url(p_lat, p_lon, o.get("dest_lat", DEFAULT_COORDS[0]), o.get("dest_lon", DEFAULT_COORDS[1]))
+                    st.markdown(f"[🗺️ Cek Rute Pengantaran di Google Maps ↗]({route_url})")
                 with c2:
                     net = int(o["total"] * 0.90)
                     st.markdown(f"### {format_rupiah(net)}")
@@ -1514,8 +1652,11 @@ def mitra_orders():
                 )
                 st.progress(o["current_day"] / max(1, o["duration_days"]))
                 c1, c2 = st.columns([2.5, 1.5])
-                c1.markdown(f"**{o['menu_name']}** — {o['customer_name']} (`{o['customer_phone']}`)")
-                c1.caption(f"📍 {o['address']} | Kloter {o['delivery_slot']} | Catatan: {o['notes']}")
+                with c1:
+                    st.markdown(f"**{o['menu_name']}** — {o['customer_name']} (`{o['customer_phone']}`)")
+                    st.caption(f"📍 {o['address']} ({o.get('distance_km', 1.0)} km) | Kloter {o['delivery_slot']} | Catatan: {o['notes']}")
+                    route_url = build_gmaps_route_url(p_lat, p_lon, o.get("dest_lat", DEFAULT_COORDS[0]), o.get("dest_lon", DEFAULT_COORDS[1]))
+                    st.link_button("🛵 Navigasi Kurir via Google Maps", url=route_url)
                 with c2:
                     idx_s = DAILY_STAGES.index(o["daily_status"]) if o["daily_status"] in DAILY_STAGES else 0
                     new_s = st.selectbox("Status Harian", DAILY_STAGES, index=idx_s, key=f"msel_{o['order_id']}")
@@ -1587,7 +1728,6 @@ def mitra_menus():
                             "available": True,
                         }
                     )
-                    # Sinkronkan badge katering berdasarkan tag menu yang ditambahkan
                     all_partner_tags = set(partner.get("badges", []))
                     all_partner_tags.update(chosen_tags)
                     partner["badges"] = list(all_partner_tags)
@@ -1709,16 +1849,27 @@ def mitra_settings():
         render_partner_onboarding()
         return
 
-    st.markdown("## ⚙️ Profil & Pengaturan Toko")
+    st.markdown("## ⚙️ Profil & Lokasi Dapur Katering")
     with st.form("m_set_form"):
         nm = st.text_input("Nama Katering", value=partner["name"])
         ow = st.text_input("Nama Pemilik", value=partner["owner"])
         ph = st.text_input("Nomor WhatsApp Dapur", value=partner.get("phone", ""))
         op = st.toggle("Toko Buka Menerima Pesanan", value=partner["is_open"])
-        lc = st.text_input("Alamat Dapur", value=partner["loc"])
+        lc = st.text_input("Alamat Lengkap Dapur", value=partner["loc"], placeholder="Contoh: Jl. Kalimasada Sekaran, Gunungpati, Semarang")
+        rad = st.number_input("Radius Maksimal Pengantaran (km)", 1, 25, int(partner.get("max_radius", 5)), 1)
+        find_pin = st.checkbox("Cari koordinat otomatis dari alamat teks dapur saat menyimpan", value=True)
+        cc1, cc2 = st.columns(2)
+        lat_in = cc1.number_input("Latitude Dapur", value=float(partner.get("lat", DEFAULT_COORDS[0])), format="%.6f")
+        lon_in = cc2.number_input("Longitude Dapur", value=float(partner.get("lon", DEFAULT_COORDS[1])), format="%.6f")
         img_url = st.text_input("URL Foto Sampul Dapur", value=partner.get("img", ""))
         ds = st.text_area("Deskripsi Katering", value=partner["desc"])
-        if st.form_submit_button("Simpan Pengaturan", type="primary"):
+
+        if st.form_submit_button("Simpan Pengaturan & Lokasi Dapur", type="primary"):
+            new_lat, new_lon = lat_in, lon_in
+            if find_pin and lc.strip():
+                found_coords = geocode_address_free(lc.strip())
+                if found_coords:
+                    new_lat, new_lon = found_coords
             partner.update(
                 {
                     "name": nm.strip(),
@@ -1726,12 +1877,18 @@ def mitra_settings():
                     "phone": ph.strip(),
                     "is_open": op,
                     "loc": lc.strip(),
+                    "lat": float(new_lat),
+                    "lon": float(new_lon),
+                    "max_radius": int(rad),
                     "img": img_url.strip() or DEFAULT_COVER_IMG,
                     "desc": ds.strip(),
                 }
             )
-            st.toast("Pengaturan toko disimpan!")
+            st.toast("Pengaturan & titik lokasi dapur disimpan!")
             st.rerun()
+
+    st.markdown("### 🗺️ Pratinjau Lokasi Dapur Katering")
+    render_map_pin(partner.get("lat", DEFAULT_COORDS[0]), partner.get("lon", DEFAULT_COORDS[1]), partner["name"])
 
 
 # ==========================================
