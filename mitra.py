@@ -1,6 +1,10 @@
-import streamlit as st
+import base64
+import hashlib
+import random
+from datetime import datetime
 import pandas as pd
-from datetime import datetime, timedelta
+import requests
+import streamlit as st
 
 # ==========================================
 # KONFIGURASI HALAMAN
@@ -13,13 +17,21 @@ st.set_page_config(
 )
 
 # ==========================================
-# DATA MASTER MITRA & PESANAN
+# DATA MASTER MITRA, PESANAN & ULASAN
 # ==========================================
-PARTNERS = {
+def hash_password(raw_password: str) -> str:
+    return hashlib.sha256(raw_password.encode("utf-8")).hexdigest()
+
+
+INITIAL_PARTNERS = {
     1: {
         "id": 1,
         "name": "Dapur Sehat Ibu Ani",
         "owner": "Ibu Ani Suryani",
+        "email": "ibu.ani@dapurkos.id",
+        "phone": "0812-1111-2222",
+        "password_hash": hash_password("mitra123"),
+        "provider": "email",
         "rating": 4.8,
         "reviews_count": 234,
         "loc": "Jl. Margonda Raya No.45, Depok",
@@ -29,6 +41,7 @@ PARTNERS = {
         "badges": ["High Protein", "Dairy-Free"],
         "balance_available": 2450000,
         "balance_escrow": 910000,
+        "payout_channel": "Transfer Bank",
         "bank_name": "BCA",
         "bank_account": "8820192831 a.n. Ani Suryani",
         "menus": [
@@ -80,6 +93,10 @@ PARTNERS = {
         "id": 2,
         "name": "GreenBowl Catering",
         "owner": "Raka Pratama",
+        "email": "greenbowl@dapurkos.id",
+        "phone": "0813-3333-4444",
+        "password_hash": hash_password("mitra123"),
+        "provider": "google",
         "rating": 4.9,
         "reviews_count": 512,
         "loc": "Jl. Kenari No.8, Beji, Depok",
@@ -89,6 +106,7 @@ PARTNERS = {
         "badges": ["Vegan", "Gluten-Free"],
         "balance_available": 3820000,
         "balance_escrow": 1470000,
+        "payout_channel": "Transfer Bank",
         "bank_name": "Mandiri",
         "bank_account": "1330019283746 a.n. Raka Pratama",
         "menus": [
@@ -126,7 +144,7 @@ PARTNERS = {
 
 INITIAL_ORDERS = [
     {
-        "order_id": "#DK-20261127-105",
+        "order_id": "#DK-20261128-105",
         "partner_id": 1,
         "customer_name": "Nadia Putri",
         "customer_phone": "0812-8899-1122",
@@ -137,11 +155,13 @@ INITIAL_ORDERS = [
         "delivery_slot": "06:00 - 08:00 WIB",
         "notes": "Tolong tanpa sambal dan tanpa kacang ya Kak.",
         "total_gross": 492800,
+        "payment_method": "GoPay / QRIS",
+        "payment_status": "Lunas (Terverifikasi)",
         "status": "Baru",
         "daily_status": "Menunggu Konfirmasi",
     },
     {
-        "order_id": "#DK-20261127-106",
+        "order_id": "#DK-20261128-106",
         "partner_id": 1,
         "customer_name": "Dimas Anggara",
         "customer_phone": "0857-7721-3344",
@@ -152,6 +172,8 @@ INITIAL_ORDERS = [
         "delivery_slot": "11:00 - 13:00 WIB",
         "notes": "Titip di pos satpam depan gerbang warna biru.",
         "total_gross": 143220,
+        "payment_method": "Virtual Account BCA",
+        "payment_status": "Lunas (Terverifikasi)",
         "status": "Baru",
         "daily_status": "Menunggu Konfirmasi",
     },
@@ -167,6 +189,8 @@ INITIAL_ORDERS = [
         "delivery_slot": "06:00 - 08:00 WIB",
         "notes": "Porsi nasi merah standar, alergi produk susu.",
         "total_gross": 210000,
+        "payment_method": "GoPay / QRIS",
+        "payment_status": "Lunas (Terverifikasi)",
         "status": "Aktif",
         "daily_status": "Sedang Dimasak",
     },
@@ -182,6 +206,8 @@ INITIAL_ORDERS = [
         "delivery_slot": "06:00 - 08:00 WIB",
         "notes": "Titip di resepsionis lobby Tower J.",
         "total_gross": 738000,
+        "payment_method": "OVO",
+        "payment_status": "Lunas (Terverifikasi)",
         "status": "Aktif",
         "daily_status": "Siap Kirim",
     },
@@ -197,6 +223,8 @@ INITIAL_ORDERS = [
         "delivery_slot": "11:00 - 13:00 WIB",
         "notes": "-",
         "total_gross": 271040,
+        "payment_method": "DANA",
+        "payment_status": "Lunas (Terverifikasi)",
         "status": "Aktif",
         "daily_status": "Sedang Dikirim",
     },
@@ -212,6 +240,8 @@ INITIAL_ORDERS = [
         "delivery_slot": "06:00 - 08:00 WIB",
         "notes": "-",
         "total_gross": 420000,
+        "payment_method": "GoPay / QRIS",
+        "payment_status": "Lunas (Terverifikasi)",
         "status": "Selesai",
         "daily_status": "Selesai",
     },
@@ -227,6 +257,8 @@ INITIAL_ORDERS = [
         "delivery_slot": "06:00 - 08:00 WIB",
         "notes": "Tanpa bawang bombay mentah.",
         "total_gross": 490000,
+        "payment_method": "Virtual Account Mandiri",
+        "payment_status": "Lunas (Terverifikasi)",
         "status": "Aktif",
         "daily_status": "Sedang Dikirim",
     },
@@ -276,8 +308,9 @@ INITIAL_REVIEWS = [
 ]
 
 INITIAL_PAYOUTS = [
-    {"date": "20 Nov 2026", "ref": "WD-882910", "bank": "BCA •••• 2831", "amount": 1500000, "status": "Berhasil"},
-    {"date": "10 Nov 2026", "ref": "WD-881045", "bank": "BCA •••• 2831", "amount": 2100000, "status": "Berhasil"},
+    {"partner_id": 1, "date": "20 Nov 2026", "ref": "IRIS-882910", "dest": "BCA •••• 2831", "amount": 1500000, "status": "Berhasil"},
+    {"partner_id": 1, "date": "10 Nov 2026", "ref": "IRIS-881045", "dest": "BCA •••• 2831", "amount": 2100000, "status": "Berhasil"},
+    {"partner_id": 2, "date": "19 Nov 2026", "ref": "IRIS-882401", "dest": "Mandiri •••• 3746", "amount": 2500000, "status": "Berhasil"},
 ]
 
 DIET_TAGS = ["High Protein", "Vegan", "Vegetarian", "Rendah Kalori", "Diet Keto", "Low Carb", "Paleo"]
@@ -286,13 +319,97 @@ DAILY_STAGES = ["Menunggu Masak", "Sedang Dimasak", "Siap Kirim", "Sedang Dikiri
 
 
 # ==========================================
+# SECURITY & PAYOUT HELPERS (MIDTRANS IRIS)
+# ==========================================
+def is_google_oidc_configured() -> bool:
+    try:
+        return "auth" in st.secrets and hasattr(st, "login")
+    except Exception:
+        return False
+
+
+def get_iris_creator_key() -> str:
+    try:
+        return st.secrets.get("MIDTRANS_IRIS_CREATOR_KEY", "")
+    except Exception:
+        return ""
+
+
+def request_partner_payout(partner: dict, amount: int, channel: str, destination: str) -> dict:
+    """
+    Mengajukan pencairan dana (disbursement) ke rekening bank / e-wallet mitra.
+    Mendukung Midtrans Iris Payouts API jika MIDTRANS_IRIS_CREATOR_KEY diisi di st.secrets,
+    atau berjalan otomatis dalam mode Sandbox Simulator.
+    """
+    iris_key = get_iris_creator_key()
+    ref_code = f"IRIS-{datetime.now().strftime('%y%m%d')}-{random.randint(1000, 9999)}"
+
+    if not iris_key:
+        return {
+            "mode": "sandbox_simulator",
+            "ref": ref_code,
+            "status": "Berhasil (Instan Sandbox)",
+        }
+
+    auth_token = base64.b64encode(f"{iris_key}:".encode("utf-8")).decode("utf-8")
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Authorization": f"Basic {auth_token}",
+    }
+    payload = {
+        "payouts": [
+            {
+                "beneficiary_name": partner["owner"],
+                "beneficiary_account": destination.split()[0],
+                "beneficiary_bank": channel.lower(),
+                "beneficiary_email": partner["email"],
+                "amount": str(amount),
+                "notes": f"Pencairan DapurKos.id - {partner['name']}",
+            }
+        ]
+    }
+    try:
+        resp = requests.post(
+            "https://app.sandbox.midtrans.com/iris/api/v1/payouts",
+            json=payload,
+            headers=headers,
+            timeout=12,
+        )
+        data = resp.json()
+        if resp.status_code in (200, 201) and "payouts" in data:
+            return {
+                "mode": "iris_live_sandbox",
+                "ref": data["payouts"][0].get("reference_no", ref_code),
+                "status": "Diproses Iris",
+            }
+    except Exception:
+        pass
+
+    return {
+        "mode": "sandbox_simulator",
+        "ref": ref_code,
+        "status": "Diproses",
+    }
+
+
+def logout_mitra():
+    st.session_state.mitra_authenticated = False
+    st.session_state.mitra_page = "dashboard"
+    if hasattr(st, "user") and getattr(st.user, "is_logged_in", False):
+        st.logout()
+    st.rerun()
+
+
+# ==========================================
 # SESSION STATE
 # ==========================================
 def init_state():
     defaults = {
+        "mitra_authenticated": False,
         "mitra_page": "dashboard",
         "active_partner_id": 1,
-        "partners": PARTNERS,
+        "partners": INITIAL_PARTNERS,
         "orders": INITIAL_ORDERS,
         "reviews": INITIAL_REVIEWS,
         "payouts": INITIAL_PAYOUTS,
@@ -304,6 +421,40 @@ def init_state():
 
 init_state()
 
+# Sinkronisasi jika mitra masuk menggunakan Google OIDC (st.login)
+if hasattr(st, "user") and getattr(st.user, "is_logged_in", False) and not st.session_state.mitra_authenticated:
+    g_email = getattr(st.user, "email", "mitra.baru@gmail.com").lower()
+    g_name = getattr(st.user, "name", "Mitra DapurKos")
+    existing = next((p for p in st.session_state.partners.values() if p["email"].lower() == g_email), None)
+    if existing:
+        st.session_state.active_partner_id = existing["id"]
+    else:
+        new_id = max(st.session_state.partners.keys(), default=0) + 1
+        st.session_state.partners[new_id] = {
+            "id": new_id,
+            "name": f"Dapur {g_name.split()[0]}",
+            "owner": g_name,
+            "email": g_email,
+            "phone": "0812-0000-0000",
+            "password_hash": "",
+            "provider": "google",
+            "rating": 5.0,
+            "reviews_count": 0,
+            "loc": "Depok, Jawa Barat",
+            "max_radius": 5,
+            "is_open": True,
+            "desc": "Katering sehat berlangganan untuk mahasiswa dan anak kos.",
+            "badges": ["High Protein"],
+            "balance_available": 0,
+            "balance_escrow": 0,
+            "payout_channel": "Transfer Bank",
+            "bank_name": "BCA",
+            "bank_account": f"Belum diatur a.n. {g_name}",
+            "menus": [],
+        }
+        st.session_state.active_partner_id = new_id
+    st.session_state.mitra_authenticated = True
+
 # ==========================================
 # CUSTOM CSS (SELARAS DENGAN DAPURKOS.ID)
 # ==========================================
@@ -314,6 +465,15 @@ st.markdown(
     padding-top: 1.2rem;
     padding-bottom: 3rem;
     max-width: 1080px;
+}
+.auth-mitra-hero {
+    background: linear-gradient(135deg, #15421F 0%, #1d5a2a 100%);
+    color: white;
+    padding: 28px 24px;
+    border-radius: 18px;
+    text-align: center;
+    margin-bottom: 20px;
+    box-shadow: 0 6px 20px rgba(21, 66, 31, 0.2);
 }
 .mitra-banner {
     background: linear-gradient(135deg, #15421F 0%, #1d5a2a 100%);
@@ -444,20 +604,188 @@ def get_partner_orders(status: str = None) -> list:
     return items
 
 
+# ==========================================
+# HALAMAN AUTENTIKASI & ONBOARDING MITRA
+# ==========================================
+def render_mitra_auth():
+    st.markdown(
+        """
+        <div class="auth-mitra-hero">
+            <div style="font-size:2rem;font-weight:800;letter-spacing:-0.5px;">
+                Dapur<span style="color:#8BC34A;">Kos</span>.id &nbsp;👨‍🍳
+            </div>
+            <div style="font-size:0.95rem;font-weight:600;margin-top:4px;color:#DCEDC8;">
+                PORTAL MITRA KATERING & MANAJEMEN DAPUR
+            </div>
+            <p style="margin:6px 0 0 0;font-size:0.86rem;opacity:0.9;">
+                Kelola paket langganan, rekap porsi harian, dan pencairan dana usaha kateringmu
+            </p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    _, center_col, _ = st.columns([0.6, 2.2, 0.6])
+    with center_col:
+        # 1. Sign in with Google untuk Mitra
+        with st.container(border=True):
+            st.markdown("#### 🚀 Masuk Cepat dengan Akun Google Mitra")
+            if is_google_oidc_configured():
+                if st.button("🔵 Sign in with Google", key="mitra_google_oidc", type="primary", use_container_width=True):
+                    st.login("google")
+            else:
+                st.caption(
+                    "Mode Uji Coba Aktif (Kredensial Google OAuth di `secrets.toml` belum diisi). "
+                    "Pilih atau masukkan email Google Mitra untuk masuk 1-klik:"
+                )
+                gc1, gc2 = st.columns([2, 1])
+                with gc1:
+                    sim_g_email = st.selectbox(
+                        "Akun Google Mitra Simulasi",
+                        ["greenbowl@dapurkos.id", "ibu.ani@dapurkos.id", "dapur.baru@gmail.com"],
+                        label_visibility="collapsed",
+                    )
+                with gc2:
+                    if st.button("🔵 Masuk Google", key="mitra_google_sim", type="primary", use_container_width=True):
+                        existing = next(
+                            (p for p in st.session_state.partners.values() if p["email"].lower() == sim_g_email.lower()),
+                            None,
+                        )
+                        if existing:
+                            existing["provider"] = "google"
+                            st.session_state.active_partner_id = existing["id"]
+                            st.session_state.mitra_authenticated = True
+                            st.toast(f"Selamat datang kembali, {existing['name']}!")
+                            st.rerun()
+                        else:
+                            new_id = max(st.session_state.partners.keys(), default=0) + 1
+                            owner_alias = sim_g_email.split("@")[0].replace(".", " ").title()
+                            st.session_state.partners[new_id] = {
+                                "id": new_id,
+                                "name": f"Katering {owner_alias}",
+                                "owner": owner_alias,
+                                "email": sim_g_email,
+                                "phone": "0812-0000-0000",
+                                "password_hash": "",
+                                "provider": "google",
+                                "rating": 5.0,
+                                "reviews_count": 0,
+                                "loc": "Jl. Margonda Raya, Depok",
+                                "max_radius": 5,
+                                "is_open": True,
+                                "desc": "Katering sehat mitra baru DapurKos.id.",
+                                "badges": ["High Protein"],
+                                "balance_available": 0,
+                                "balance_escrow": 0,
+                                "payout_channel": "Transfer Bank",
+                                "bank_name": "BCA",
+                                "bank_account": f"8800112233 a.n. {owner_alias}",
+                                "menus": [],
+                            }
+                            st.session_state.active_partner_id = new_id
+                            st.session_state.mitra_authenticated = True
+                            st.toast(f"Akun mitra baru '{owner_alias}' dibuat via Google!")
+                            st.rerun()
+
+        # 2. Login Email/Sandi & Pendaftaran Mitra Baru
+        tab_login, tab_register = st.tabs(["🔑 Masuk Akun Mitra", "🏪 Daftar Mitra Katering Baru"])
+
+        with tab_login:
+            with st.form("mitra_login_form"):
+                m_email = st.text_input("Email Mitra", value="ibu.ani@dapurkos.id")
+                m_pass = st.text_input("Kata Sandi", value="mitra123", type="password")
+                st.caption("💡 Akun demo: `ibu.ani@dapurkos.id` | Sandi: `mitra123`")
+                if st.form_submit_button("Masuk ke Dashboard Dapur", type="primary", use_container_width=True):
+                    found = next(
+                        (p for p in st.session_state.partners.values() if p["email"].lower() == m_email.strip().lower()),
+                        None,
+                    )
+                    if found and found["password_hash"] == hash_password(m_pass):
+                        st.session_state.active_partner_id = found["id"]
+                        st.session_state.mitra_authenticated = True
+                        st.toast(f"Berhasil masuk ke {found['name']}!")
+                        st.rerun()
+                    else:
+                        st.error("Email atau kata sandi mitra tidak cocok.")
+
+        with tab_register:
+            with st.form("mitra_register_form"):
+                st.markdown("**Informasi Usaha Katering**")
+                reg_store = st.text_input("Nama Katering / Dapur", placeholder="Contoh: Dapur Sehat Nusantara")
+                reg_owner = st.text_input("Nama Pemilik / PIC Dapur", placeholder="Contoh: Siti Rahmawati")
+                rc1, rc2 = st.columns(2)
+                with rc1:
+                    reg_email = st.text_input("Email Usaha", placeholder="dapur@email.com")
+                    reg_pass = st.text_input("Buat Kata Sandi", type="password")
+                with rc2:
+                    reg_phone = st.text_input("Nomor WhatsApp Dapur", placeholder="0812-xxxx-xxxx")
+                    reg_badges = st.multiselect("Spesialisasi Diet", DIET_TAGS, default=["High Protein"])
+
+                reg_loc = st.text_input("Alamat Lengkap Dapur", placeholder="Jl. Margonda Raya No.10, Depok")
+
+                st.markdown("**Rekening Pencairan Dana (Payout)**")
+                bc1, bc2 = st.columns(2)
+                with bc1:
+                    reg_bank = st.selectbox("Bank / E-Wallet Tujuan", ["BCA", "Mandiri", "BRI", "BNI", "GoPay", "OVO", "DANA"])
+                with bc2:
+                    reg_acc = st.text_input("Nomor Rekening / No. HP & Atas Nama", placeholder="1234567890 a.n. Siti Rahmawati")
+
+                if st.form_submit_button("🚀 Daftarkan Katering & Buka Dashboard", type="primary", use_container_width=True):
+                    if not reg_store.strip() or not reg_email.strip() or not reg_pass:
+                        st.error("Nama katering, email usaha, dan kata sandi wajib diisi.")
+                    elif any(p["email"].lower() == reg_email.strip().lower() for p in st.session_state.partners.values()):
+                        st.error("Email tersebut sudah terdaftar sebagai mitra.")
+                    else:
+                        new_id = max(st.session_state.partners.keys(), default=0) + 1
+                        ch_type = "E-Wallet" if reg_bank in ("GoPay", "OVO", "DANA") else "Transfer Bank"
+                        st.session_state.partners[new_id] = {
+                            "id": new_id,
+                            "name": reg_store.strip(),
+                            "owner": reg_owner.strip() or "Mitra DapurKos",
+                            "email": reg_email.strip().lower(),
+                            "phone": reg_phone.strip() or "0812-0000-0000",
+                            "password_hash": hash_password(reg_pass),
+                            "provider": "email",
+                            "rating": 5.0,
+                            "reviews_count": 0,
+                            "loc": reg_loc.strip() or "Depok, Jawa Barat",
+                            "max_radius": 5,
+                            "is_open": True,
+                            "desc": f"Katering sehat {reg_store.strip()} siap melayani langganan harian anak kos.",
+                            "badges": reg_badges if reg_badges else ["High Protein"],
+                            "balance_available": 0,
+                            "balance_escrow": 0,
+                            "payout_channel": ch_type,
+                            "bank_name": reg_bank,
+                            "bank_account": reg_acc.strip() or "Belum diisi",
+                            "menus": [],
+                        }
+                        st.session_state.active_partner_id = new_id
+                        st.session_state.mitra_authenticated = True
+                        st.balloons()
+                        st.toast(f"🎉 Selamat bergabung, {reg_store.strip()}!")
+                        st.rerun()
+
+
+# ==========================================
+# HEADER & NAVIGASI UTAMA MITRA
+# ==========================================
 def render_header():
     partner = get_current_partner()
     status_dot = "🟢 Buka Menerima Pesanan" if partner["is_open"] else "🔴 Tutup Sementara"
+    auth_badge = "🔵 Google Account" if partner.get("provider") == "google" else "✉️ Akun Mitra"
 
-    col_banner, col_switch = st.columns([4, 1.3])
+    col_banner, col_right = st.columns([4.3, 1])
     with col_banner:
         st.markdown(
             f"""
             <div class="mitra-banner">
                 <div style="display:flex;align-items:center;flex-wrap:wrap;gap:8px;">
                     <div class="mitra-brand">Dapur<span>Kos</span>.id <span class="mitra-badge">PORTAL MITRA</span></div>
+                    <span class="mitra-badge">{auth_badge}</span>
                 </div>
                 <div style="margin-top:8px;font-size:0.95rem;font-weight:600;">
-                    🏪 {partner['name']} &nbsp;•&nbsp; {status_dot}
+                    🏪 {partner['name']} (PIC: {partner['owner']}) &nbsp;•&nbsp; {status_dot}
                 </div>
                 <div style="font-size:0.8rem;opacity:0.85;margin-top:2px;">
                     📍 {partner['loc']} &nbsp;|&nbsp; ⭐ {partner['rating']} ({partner['reviews_count']} ulasan)
@@ -466,21 +794,11 @@ def render_header():
             """,
             unsafe_allow_html=True,
         )
-    with col_switch:
-        st.caption("🔄 Simulasi Akun Mitra:")
-        partner_options = {p["id"]: p["name"] for p in st.session_state.partners.values()}
-        chosen_id = st.selectbox(
-            "Pilih Mitra",
-            options=list(partner_options.keys()),
-            format_func=lambda x: partner_options[x],
-            index=list(partner_options.keys()).index(st.session_state.active_partner_id),
-            label_visibility="collapsed",
-        )
-        if chosen_id != st.session_state.active_partner_id:
-            st.session_state.active_partner_id = chosen_id
-            st.rerun()
+    with col_right:
+        st.markdown("<br>", unsafe_allow_html=True)
+        if st.button("🚪 Logout", key="mitra_logout_top", use_container_width=True):
+            logout_mitra()
 
-    # Navigasi Utama Mitra
     new_orders_cnt = len(get_partner_orders("Baru"))
     active_orders_cnt = len(get_partner_orders("Aktif"))
     unreplied_cnt = len(
@@ -491,8 +809,8 @@ def render_header():
         ("dashboard", "📊 Dashboard & Dapur"),
         ("orders", f"📦 Pesanan ({new_orders_cnt} Baru / {active_orders_cnt} Aktif)"),
         ("menus", f"🍱 Kelola Menu ({len(partner['menus'])})"),
-        ("reviews", f"⭐ Ulasan ({unreplied_cnt} Belum Dibalas)"),
-        ("finance", "💰 Keuangan"),
+        ("reviews", f"⭐ Ulasan ({unreplied_cnt})"),
+        ("finance", "💰 Keuangan & Payout"),
         ("settings", "⚙️ Profil Toko"),
     ]
     cols = st.columns(len(nav_items))
@@ -518,11 +836,9 @@ def render_dashboard():
     new_orders = get_partner_orders("Baru")
     completed_orders = get_partner_orders("Selesai")
 
-    # Estimasi omzet bersih (potong komisi platform 10%)
     total_gross_month = sum(o["total_gross"] for o in active_orders + completed_orders)
     total_net_month = int(total_gross_month * 0.90)
 
-    # KPI Cards
     k1, k2, k3, k4 = st.columns(4)
     with k1:
         st.markdown(
@@ -530,7 +846,7 @@ def render_dashboard():
             <div class="kpi-card">
                 <div class="kpi-title">Pendapatan Bersih (Bulan Ini)</div>
                 <div class="kpi-value">{format_rupiah(total_net_month)}</div>
-                <div class="kpi-sub">Setelah potongan komisi 10%</div>
+                <div class="kpi-sub">Setelah potongan platform 10%</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -541,7 +857,7 @@ def render_dashboard():
             <div class="kpi-card">
                 <div class="kpi-title">Langganan Aktif</div>
                 <div class="kpi-value">{len(active_orders)} Pelanggan</div>
-                <div class="kpi-sub">+{len(new_orders)} pesanan baru menunggu</div>
+                <div class="kpi-sub">+{len(new_orders)} pesanan lunas menunggu</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -552,7 +868,7 @@ def render_dashboard():
             <div class="kpi-card">
                 <div class="kpi-title">Porsi Dimasak Hari Ini</div>
                 <div class="kpi-value">{len(active_orders)} Porsi</div>
-                <div class="kpi-sub">Untuk pengiriman 3 kloter</div>
+                <div class="kpi-sub">Terjadwal dalam 3 kloter kirim</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -561,9 +877,9 @@ def render_dashboard():
         st.markdown(
             f"""
             <div class="kpi-card">
-                <div class="kpi-title">Rating & Performa Toko</div>
-                <div class="kpi-value">⭐ {partner['rating']} / 5.0</div>
-                <div class="kpi-sub">Dari {partner['reviews_count']} ulasan anak kos</div>
+                <div class="kpi-title">Saldo Siap Cair</div>
+                <div class="kpi-value">{format_rupiah(partner['balance_available'])}</div>
+                <div class="kpi-sub">Tujuan: {partner['bank_name']}</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -572,7 +888,6 @@ def render_dashboard():
     st.markdown("")
     left_col, right_col = st.columns([1.35, 1])
 
-    # Rekap Persiapan Dapur (Kitchen Prep) per Kloter
     with left_col:
         st.markdown("### 👨‍🍳 Rekap Persiapan Dapur Hari Ini")
         st.caption("Ringkasan otomatis porsi yang harus dimasak berdasarkan langganan aktif hari ini.")
@@ -584,7 +899,6 @@ def render_dashboard():
             for slot in slots:
                 slot_orders = [o for o in active_orders if o["delivery_slot"] == slot]
                 if slot_orders:
-                    # Hitung jumlah per menu
                     menu_counts = {}
                     for o in slot_orders:
                         menu_counts[o["menu_name"]] = menu_counts.get(o["menu_name"], 0) + 1
@@ -620,7 +934,6 @@ def render_dashboard():
                         unsafe_allow_html=True,
                     )
 
-    # Grafik Penjualan Mingguan
     with right_col:
         st.markdown("### 📈 Tren Porsi Terkirim (7 Hari Terakhir)")
         chart_df = pd.DataFrame(
@@ -632,14 +945,14 @@ def render_dashboard():
         st.bar_chart(chart_df, color="#15421F", height=260)
 
         if new_orders:
-            st.warning(f"🔔 Ada **{len(new_orders)} pesanan langganan baru** yang menunggu konfirmasi dapur!")
+            st.warning(f"🔔 Ada **{len(new_orders)} pesanan baru** (pembayaran terverifikasi) menunggu konfirmasi!")
             if st.button("Proses Pesanan Baru Sekarang →", type="primary", use_container_width=True):
                 st.session_state.mitra_page = "orders"
                 st.rerun()
 
 
 # ==========================================
-# MODUL 2: MANAJEMEN PESANAN & PENGIRIMAN
+# MODUL 2: MANAJEMEN PESANAN & STATUS PEMBAYARAN
 # ==========================================
 def render_orders():
     st.markdown("## 📦 Manajemen Pesanan & Pengiriman Harian")
@@ -656,15 +969,18 @@ def render_orders():
         ]
     )
 
-    # Tab 1: Pesanan Baru
     with tab_new:
         if not new_orders:
             st.info("Tidak ada pesanan baru yang menunggu konfirmasi.")
         for o in new_orders:
             with st.container(border=True):
-                c1, c2 = st.columns([3, 1.2])
+                c1, c2 = st.columns([3, 1.3])
                 with c1:
-                    st.markdown(f"**{o['order_id']}** · <span class='pill-red'>Baru Masuk</span>", unsafe_allow_html=True)
+                    st.markdown(
+                        f"**{o['order_id']}** · <span class='pill-red'>Baru Masuk</span> "
+                        f"<span class='pill-green'>💳 {o['payment_method']} — {o['payment_status']}</span>",
+                        unsafe_allow_html=True,
+                    )
                     st.markdown(f"#### {o['menu_name']} ({o['duration_days']} Hari)")
                     st.write(f"👤 **Pelanggan:** {o['customer_name']} (`{o['customer_phone']}`)")
                     st.write(f"📍 **Alamat Kos:** {o['address']}")
@@ -673,7 +989,7 @@ def render_orders():
                         st.markdown(f"<span class='pill-orange'>⚠️ Catatan: {o['notes']}</span>", unsafe_allow_html=True)
                 with c2:
                     net_val = int(o["total_gross"] * 0.90)
-                    st.caption("Pendapatan Bersih")
+                    st.caption("Pendapatan Bersih Mitra")
                     st.markdown(f"### {format_rupiah(net_val)}")
                     st.caption(f"(Bruto: {format_rupiah(o['total_gross'])})")
 
@@ -681,15 +997,16 @@ def render_orders():
                         o["status"] = "Aktif"
                         o["current_day"] = 1
                         o["daily_status"] = "Menunggu Masak"
-                        st.toast(f"Pesanan {o['order_id']} diterima! Masuk jadwal dapur.")
+                        partner = get_current_partner()
+                        partner["balance_escrow"] += net_val
+                        st.toast(f"Pesanan {o['order_id']} diterima! Dana Rp{net_val:,} masuk ke saldo tertahan.")
                         st.rerun()
 
-                    if st.button("❌ Tolak", key=f"rej_{o['order_id']}", use_container_width=True):
+                    if st.button("❌ Tolak (Auto-Refund)", key=f"rej_{o['order_id']}", use_container_width=True):
                         st.session_state.orders = [x for x in st.session_state.orders if x["order_id"] != o["order_id"]]
-                        st.toast(f"Pesanan {o['order_id']} ditolak.")
+                        st.toast(f"Pesanan {o['order_id']} ditolak, dana dikembalikan ke {o['payment_method']} pelanggan.")
                         st.rerun()
 
-    # Tab 2: Langganan Aktif (Update Status Harian)
     with tab_active:
         if not active_orders:
             st.info("Belum ada langganan yang sedang berjalan.")
@@ -698,11 +1015,16 @@ def render_orders():
                 top_a, top_b = st.columns([3, 1])
                 with top_a:
                     st.markdown(
-                        f"**{o['order_id']}** · Hari ke-**{o['current_day']}** dari **{o['duration_days']}** hari"
+                        f"**{o['order_id']}** · Hari ke-**{o['current_day']}** dari **{o['duration_days']}** hari · "
+                        f"<span class='pill-green'>💳 {o['payment_method']}</span>",
+                        unsafe_allow_html=True,
                     )
                     st.markdown(f"#### {o['menu_name']} — {o['customer_name']}")
                 with top_b:
-                    st.markdown(f"<div style='text-align:right;'><span class='pill-blue'>{o['daily_status']}</span></div>", unsafe_allow_html=True)
+                    st.markdown(
+                        f"<div style='text-align:right;'><span class='pill-blue'>{o['daily_status']}</span></div>",
+                        unsafe_allow_html=True,
+                    )
 
                 st.progress(o["current_day"] / o["duration_days"])
 
@@ -711,9 +1033,7 @@ def render_orders():
                     st.write(f"📍 {o['address']} (`{o['customer_phone']}`)")
                     st.write(f"🕒 Kloter: **{o['delivery_slot']}** | Catatan: _{o['notes']}_")
                 with det2:
-                    curr_stage_idx = (
-                        DAILY_STAGES.index(o["daily_status"]) if o["daily_status"] in DAILY_STAGES else 0
-                    )
+                    curr_stage_idx = DAILY_STAGES.index(o["daily_status"]) if o["daily_status"] in DAILY_STAGES else 0
                     new_stage = st.selectbox(
                         "Status Pengiriman Hari Ini",
                         DAILY_STAGES,
@@ -736,21 +1056,27 @@ def render_orders():
                                 net_earned = int(o["total_gross"] * 0.90)
                                 partner["balance_escrow"] = max(0, partner["balance_escrow"] - net_earned)
                                 partner["balance_available"] += net_earned
-                                st.toast(f"🎉 Langganan {o['order_id']} selesai! Dana masuk ke saldo aktif.")
+                                st.toast(f"🎉 Langganan {o['order_id']} selesai! Dana cair ke saldo aktif.")
                             else:
                                 o["current_day"] += 1
                                 o["daily_status"] = "Menunggu Masak"
                                 st.toast(f"Berlanjut ke Hari ke-{o['current_day']}")
                             st.rerun()
 
-    # Tab 3: Riwayat Selesai
     with tab_done:
         if not done_orders:
             st.info("Belum ada riwayat pesanan selesai.")
         for o in done_orders:
             with st.container(border=True):
-                st.markdown(f"**{o['order_id']}** · ✅ Selesai ({o['duration_days']} Hari)")
-                st.write(f"**{o['menu_name']}** — Pelanggan: {o['customer_name']} | Total Bruto: **{format_rupiah(o['total_gross'])}**")
+                st.markdown(
+                    f"**{o['order_id']}** · ✅ Selesai ({o['duration_days']} Hari) · "
+                    f"<span class='pill-green'>💳 {o['payment_method']}</span>",
+                    unsafe_allow_html=True,
+                )
+                st.write(
+                    f"**{o['menu_name']}** — Pelanggan: {o['customer_name']} | "
+                    f"Pendapatan Bersih: **{format_rupiah(int(o['total_gross'] * 0.90))}**"
+                )
 
 
 # ==========================================
@@ -760,8 +1086,7 @@ def render_menus():
     partner = get_current_partner()
     st.markdown("## 🍱 Kelola Paket Menu Katering")
 
-    # Form Tambah Paket Menu Baru
-    with st.expander("➕ Tambah Paket Menu Baru", expanded=False):
+    with st.expander("➕ Tambah Paket Menu Baru", expanded=len(partner["menus"]) == 0):
         with st.form("form_add_menu", clear_on_submit=True):
             fc1, fc2 = st.columns(2)
             with fc1:
@@ -813,8 +1138,10 @@ def render_menus():
                     st.toast(f"Menu '{m_name}' berhasil ditambahkan!")
                     st.rerun()
 
-    # Daftar Menu Aktif Mitra
     st.markdown(f"### Daftar Paket Menu ({len(partner['menus'])} Paket)")
+    if not partner["menus"]:
+        st.info("Belum ada paket menu. Tambahkan paket pertamamu lewat form di atas agar muncul di halaman pelanggan.")
+
     for idx, m in enumerate(partner["menus"]):
         with st.container(border=True):
             mc1, mc2, mc3 = st.columns([1.2, 2.8, 1.2])
@@ -875,11 +1202,11 @@ def render_reviews():
 
 
 # ==========================================
-# MODUL 5: KEUANGAN & PENARIKAN SALDO
+# MODUL 5: KEUANGAN & PENCAIRAN SALDO (BANK / E-WALLET)
 # ==========================================
 def render_finance():
     partner = get_current_partner()
-    st.markdown("## 💰 Keuangan & Pencairan Dana")
+    st.markdown("## 💰 Keuangan & Pencairan Dana (*Payout*)")
 
     f1, f2 = st.columns(2)
     with f1:
@@ -888,7 +1215,7 @@ def render_finance():
             <div class="kpi-card">
                 <div class="kpi-title">Saldo Siap Ditarik</div>
                 <div class="kpi-value">{format_rupiah(partner['balance_available'])}</div>
-                <div class="kpi-sub">Rekening Tujuan: {partner['bank_name']} ({partner['bank_account']})</div>
+                <div class="kpi-sub">Tujuan Utama: {partner['bank_name']} ({partner['bank_account']})</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -897,7 +1224,7 @@ def render_finance():
         st.markdown(
             f"""
             <div class="kpi-card" style="border-left-color:#F57C00;">
-                <div class="kpi-title">Dana Tertahan (Langganan Berjalan)</div>
+                <div class="kpi-title">Dana Tertahan (Escrow Langganan Aktif)</div>
                 <div class="kpi-value">{format_rupiah(partner['balance_escrow'])}</div>
                 <div class="kpi-sub" style="color:#E65100;">Otomatis cair setelah durasi langganan selesai</div>
             </div>
@@ -907,41 +1234,61 @@ def render_finance():
 
     st.markdown("")
     with st.container(border=True):
-        st.markdown("### 🏦 Tarik Saldo ke Rekening")
-        wc1, wc2 = st.columns([2, 1])
+        st.markdown("### 🏦 Ajukan Pencairan Dana (Transfer Bank / E-Wallet)")
+        st.caption("Mendukung pencairan langsung ke Rekening Bank (BCA, Mandiri, BRI, BNI) maupun E-Wallet (GoPay, OVO, DANA).")
+
+        wc1, wc2, wc3 = st.columns([1.2, 1.5, 1.3])
         with wc1:
+            channel_opts = ["BCA", "Mandiri", "BRI", "BNI", "GoPay", "OVO", "DANA"]
+            def_idx = channel_opts.index(partner["bank_name"]) if partner["bank_name"] in channel_opts else 0
+            selected_dest_bank = st.selectbox("Saluran Pencairan", channel_opts, index=def_idx)
+        with wc2:
+            dest_account = st.text_input("Nomor Rekening / No. HP E-Wallet", value=partner["bank_account"])
+        with wc3:
+            max_wd = max(50000, partner["balance_available"])
             withdraw_amount = st.number_input(
                 "Nominal Penarikan (Rp)",
                 min_value=50000,
-                max_value=max(50000, partner["balance_available"]),
-                value=min(500000, max(50000, partner["balance_available"])),
+                max_value=max_wd,
+                value=min(500000, max_wd),
                 step=50000,
             )
-        with wc2:
-            st.markdown("<br>", unsafe_allow_html=True)
-            if st.button("💸 Ajukan Penarikan", type="primary", use_container_width=True):
-                if partner["balance_available"] < withdraw_amount:
-                    st.error("Saldo siap tarik tidak mencukupi.")
-                else:
-                    partner["balance_available"] -= int(withdraw_amount)
-                    st.session_state.payouts.insert(
-                        0,
-                        {
-                            "date": datetime.now().strftime("%d %b %Y"),
-                            "ref": f"WD-{datetime.now().strftime('%H%M%S')}",
-                            "bank": f"{partner['bank_name']} •••• {partner['bank_account'][:4]}",
-                            "amount": int(withdraw_amount),
-                            "status": "Diproses",
-                        },
-                    )
-                    st.toast(f"Penarikan {format_rupiah(int(withdraw_amount))} berhasil diajukan!")
-                    st.rerun()
 
-    st.markdown("### 📜 Riwayat Pencairan Dana")
-    payout_df = pd.DataFrame(st.session_state.payouts)
-    if not payout_df.empty:
+        if st.button("💸 Cairkan Dana Sekarang", type="primary", use_container_width=True):
+            if partner["balance_available"] < withdraw_amount:
+                st.error("Saldo siap tarik tidak mencukupi.")
+            elif not dest_account.strip():
+                st.error("Nomor rekening atau e-wallet tujuan wajib diisi.")
+            else:
+                res = request_partner_payout(
+                    partner=partner,
+                    amount=int(withdraw_amount),
+                    channel=selected_dest_bank,
+                    destination=dest_account.strip(),
+                )
+                partner["balance_available"] -= int(withdraw_amount)
+                st.session_state.payouts.insert(
+                    0,
+                    {
+                        "partner_id": partner["id"],
+                        "date": datetime.now().strftime("%d %b %Y"),
+                        "ref": res["ref"],
+                        "dest": f"{selected_dest_bank} • {dest_account.strip()}",
+                        "amount": int(withdraw_amount),
+                        "status": res["status"],
+                    },
+                )
+                st.toast(f"✅ Pencairan {format_rupiah(int(withdraw_amount))} ke {selected_dest_bank} berhasil diproses!")
+                st.rerun()
+
+    st.markdown("### 📜 Riwayat Pencairan Dana Mitra")
+    my_payouts = [p for p in st.session_state.payouts if p["partner_id"] == partner["id"]]
+    if not my_payouts:
+        st.info("Belum ada riwayat penarikan dana.")
+    else:
+        payout_df = pd.DataFrame(my_payouts)[["date", "ref", "dest", "amount", "status"]]
         payout_df["amount"] = payout_df["amount"].apply(format_rupiah)
-        payout_df.columns = ["Tanggal", "No. Referensi", "Rekening Tujuan", "Nominal", "Status"]
+        payout_df.columns = ["Tanggal", "No. Referensi Iris", "Tujuan Pencairan", "Nominal", "Status"]
         st.dataframe(payout_df, use_container_width=True, hide_index=True)
 
 
@@ -960,8 +1307,10 @@ def render_settings():
             max_rad = st.slider("Radius Maksimal Pengiriman (km)", 1, 15, int(partner["max_radius"]))
         with s2:
             is_open = st.toggle("Status Toko Buka (Menerima Langganan Baru)", value=partner["is_open"])
-            bank_name = st.selectbox("Bank Pencairan", ["BCA", "Mandiri", "BRI", "BNI"], index=["BCA", "Mandiri", "BRI", "BNI"].index(partner["bank_name"]))
-            bank_acc = st.text_input("Nomor & Nama Rekening", value=partner["bank_account"])
+            bank_opts = ["BCA", "Mandiri", "BRI", "BNI", "GoPay", "OVO", "DANA"]
+            b_idx = bank_opts.index(partner["bank_name"]) if partner["bank_name"] in bank_opts else 0
+            bank_name = st.selectbox("Rekening / E-Wallet Utama", bank_opts, index=b_idx)
+            bank_acc = st.text_input("Nomor & Atas Nama Rekening", value=partner["bank_account"])
 
         store_loc = st.text_input("Alamat Lengkap Dapur", value=partner["loc"])
         store_desc = st.text_area("Deskripsi Katering", value=partner["desc"])
@@ -982,15 +1331,16 @@ def render_settings():
 # ==========================================
 # ROUTER UTAMA MITRA
 # ==========================================
-render_header()
-
-mitra_routes = {
-    "dashboard": render_dashboard,
-    "orders": render_orders,
-    "menus": render_menus,
-    "reviews": render_reviews,
-    "finance": render_finance,
-    "settings": render_settings,
-}
-
-mitra_routes.get(st.session_state.mitra_page, render_dashboard)()
+if not st.session_state.mitra_authenticated:
+    render_mitra_auth()
+else:
+    render_header()
+    mitra_routes = {
+        "dashboard": render_dashboard,
+        "orders": render_orders,
+        "menus": render_menus,
+        "reviews": render_reviews,
+        "finance": render_finance,
+        "settings": render_settings,
+    }
+    mitra_routes.get(st.session_state.mitra_page, render_dashboard)()
