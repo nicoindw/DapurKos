@@ -1,5 +1,9 @@
-import streamlit as st
+import base64
+import hashlib
+import random
 from datetime import datetime, timedelta
+import requests
+import streamlit as st
 
 # ==========================================
 # KONFIGURASI HALAMAN
@@ -338,17 +342,40 @@ SEARCH_SUGGESTIONS = [
     "Quinoa Bowl",
 ]
 
+PAYMENT_CHANNELS = {
+    "GoPay / QRIS": {
+        "code": "GOPAY_QRIS",
+        "enabled_payments": ["gopay", "other_qris"],
+        "desc": "Bayar instan via aplikasi Gojek atau scan QRIS dari semua e-wallet & m-banking.",
+    },
+    "OVO": {
+        "code": "OVO",
+        "enabled_payments": ["other_qris"],
+        "desc": "Pembayaran langsung via nomor OVO atau QRIS terintegrasi.",
+    },
+    "DANA": {
+        "code": "DANA",
+        "enabled_payments": ["other_qris"],
+        "desc": "Saldo DANA atau QRIS tanpa biaya admin tambahan.",
+    },
+    "Virtual Account (BCA / BNI / BRI / Mandiri)": {
+        "code": "BANK_VA",
+        "enabled_payments": ["bca_va", "bni_va", "bri_va", "echannel"],
+        "desc": "Verifikasi otomatis via nomor Virtual Account bank pilihanmu.",
+    },
+}
+
 DEFAULT_REVIEWS = [
-    {"name": "Budi Santoso", "initial": "BS", "rating": 5, "date": "20 Sep 2026", "text": "Makanannya enak banget! Porsi pas, bumbunya mantap. Sudah langganan 3 bulan dan selalu puas."},
-    {"name": "Dewi Lestari", "initial": "DL", "rating": 4, "date": "18 Sep 2026", "text": "Menu variatif dan sehat. Sayangnya kadang nasi terlalu lembek, tapi overall bagus."},
-    {"name": "Ahmad Rizky", "initial": "AR", "rating": 5, "date": "15 Sep 2026", "text": "Harga terjangkau untuk kualitas sekelas ini. Pengiriman selalu tepat waktu. Recommended!"},
-    {"name": "Siti Nurhaliza", "initial": "SN", "rating": 4, "date": "10 Sep 2026", "text": "Senang banget ada opsi dairy-free. Packaging rapi dan ramah lingkungan."},
-    {"name": "Fajar Prasetyo", "initial": "FP", "rating": 5, "date": "5 Sep 2026", "text": "Paket keto-nya juara! Sudah turun 5kg dalam sebulan. Terima kasih DapurKos!"},
+    {"name": "Budi Santoso", "initial": "BS", "rating": 5, "date": "20 Nov 2026", "text": "Makanannya enak banget! Porsi pas, bumbunya mantap. Sudah langganan 3 bulan dan selalu puas."},
+    {"name": "Dewi Lestari", "initial": "DL", "rating": 4, "date": "18 Nov 2026", "text": "Menu variatif dan sehat. Sayangnya kadang nasi terlalu lembek, tapi overall bagus."},
+    {"name": "Ahmad Rizky", "initial": "AR", "rating": 5, "date": "15 Nov 2026", "text": "Harga terjangkau untuk kualitas sekelas ini. Pengiriman selalu tepat waktu. Recommended!"},
+    {"name": "Siti Nurhaliza", "initial": "SN", "rating": 4, "date": "10 Nov 2026", "text": "Senang banget ada opsi dairy-free. Packaging rapi dan ramah lingkungan."},
+    {"name": "Fajar Prasetyo", "initial": "FP", "rating": 5, "date": "5 Nov 2026", "text": "Paket keto-nya juara! Sudah turun 5kg dalam sebulan. Terima kasih DapurKos!"},
 ]
 
 DEFAULT_ACTIVE_ORDERS = [
     {
-        "order_id": "#DK-20260920-001",
+        "order_id": "#DK-20261120-001",
         "status": "Diproses",
         "step": 3,
         "menu_name": "Paket High Protein A",
@@ -356,10 +383,11 @@ DEFAULT_ACTIVE_ORDERS = [
         "duration_label": "7 Hari",
         "progress_text": "Hari ke-3 dari 7",
         "total": 210000,
+        "payment_method": "GoPay / QRIS",
         "img": "https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=200&h=200&fit=crop",
     },
     {
-        "order_id": "#DK-20260918-003",
+        "order_id": "#DK-20261118-003",
         "status": "Dikirim",
         "step": 4,
         "menu_name": "Paket Vegan Delight",
@@ -367,6 +395,7 @@ DEFAULT_ACTIVE_ORDERS = [
         "duration_label": "14 Hari",
         "progress_text": "Hari ke-12 dari 14",
         "total": 490000,
+        "payment_method": "Virtual Account",
         "img": "https://images.unsplash.com/photo-1512621776951-a57141f2eefd?w=200&h=200&fit=crop",
     },
 ]
@@ -378,7 +407,7 @@ DEFAULT_HISTORY_ORDERS = [
         "menu_name": "Paket Rendah Kalori B",
         "catering_name": "NutriBox",
         "duration_label": "7 Hari",
-        "completed_date": "10 Sep 2026",
+        "completed_date": "10 Nov 2026",
         "total": 245000,
         "img": "https://images.unsplash.com/photo-1490645935967-10de6ba17061?w=200&h=200&fit=crop",
     },
@@ -388,30 +417,156 @@ DEFAULT_HISTORY_ORDERS = [
         "menu_name": "Paket Diet Keto Premium",
         "catering_name": "KetoKitchen",
         "duration_label": "30 Hari",
-        "completed_date": "1 Sep 2026",
+        "completed_date": "1 Nov 2026",
         "total": 750000,
         "img": "https://images.unsplash.com/photo-1504674900247-0877df9cc836?w=200&h=200&fit=crop",
     },
-    {
-        "catering_id": 1,
-        "menu_id": 102,
-        "menu_name": "Paket High Protein B",
-        "catering_name": "Dapur Sehat Ibu Ani",
-        "duration_label": "14 Hari",
-        "completed_date": "15 Aug 2026",
-        "total": 420000,
-        "img": "https://images.unsplash.com/photo-1498837167922-ddd27525d352?w=200&h=200&fit=crop",
-    },
 ]
+
+
+# ==========================================
+# SECURITY & PAYMENT HELPERS
+# ==========================================
+def hash_password(raw_password: str) -> str:
+    return hashlib.sha256(raw_password.encode("utf-8")).hexdigest()
+
+
+def is_google_oidc_configured() -> bool:
+    try:
+        return "auth" in st.secrets and hasattr(st, "login")
+    except Exception:
+        return False
+
+
+def get_midtrans_server_key() -> str:
+    try:
+        return st.secrets.get("MIDTRANS_SERVER_KEY", "")
+    except Exception:
+        return ""
+
+
+def create_midtrans_transaction(
+    order_id: str,
+    gross_amount: int,
+    customer_name: str,
+    customer_email: str,
+    customer_phone: str,
+    enabled_payments: list,
+    items: list,
+) -> dict:
+    """
+    Membuat transaksi Snap Sandbox ke Midtrans REST API.
+    Jika MIDTRANS_SERVER_KEY belum diatur di st.secrets, otomatis mengembalikan mode simulasi.
+    """
+    server_key = get_midtrans_server_key()
+    if not server_key:
+        va_number = f"88010{random.randint(1000000000, 9999999999)}"
+        return {
+            "mode": "sandbox_simulator",
+            "order_id": order_id,
+            "redirect_url": None,
+            "va_number": va_number,
+            "qris_ref": f"QRIS-DK-{random.randint(100000, 999999)}",
+        }
+
+    auth_token = base64.b64encode(f"{server_key}:".encode("utf-8")).decode("utf-8")
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Authorization": f"Basic {auth_token}",
+    }
+    payload = {
+        "transaction_details": {
+            "order_id": order_id,
+            "gross_amount": int(gross_amount),
+        },
+        "enabled_payments": enabled_payments,
+        "item_details": items,
+        "customer_details": {
+            "first_name": customer_name,
+            "email": customer_email,
+            "phone": customer_phone,
+        },
+    }
+
+    try:
+        resp = requests.post(
+            "https://app.sandbox.midtrans.com/snap/v1/transactions",
+            json=payload,
+            headers=headers,
+            timeout=12,
+        )
+        data = resp.json()
+        if resp.status_code in (200, 201) and "redirect_url" in data:
+            return {
+                "mode": "midtrans_live_sandbox",
+                "order_id": order_id,
+                "token": data.get("token"),
+                "redirect_url": data.get("redirect_url"),
+            }
+        return {
+            "mode": "sandbox_simulator",
+            "order_id": order_id,
+            "redirect_url": None,
+            "error_note": data.get("error_messages", ["Gagal menghubungi Snap API"])[0],
+            "va_number": f"88010{random.randint(1000000000, 9999999999)}",
+            "qris_ref": f"QRIS-DK-{random.randint(100000, 999999)}",
+        }
+    except Exception as exc:
+        return {
+            "mode": "sandbox_simulator",
+            "order_id": order_id,
+            "redirect_url": None,
+            "error_note": str(exc),
+            "va_number": f"88010{random.randint(1000000000, 9999999999)}",
+            "qris_ref": f"QRIS-DK-{random.randint(100000, 999999)}",
+        }
+
+
+def check_midtrans_status(order_id: str) -> str:
+    server_key = get_midtrans_server_key()
+    if not server_key:
+        return "pending"
+    auth_token = base64.b64encode(f"{server_key}:".encode("utf-8")).decode("utf-8")
+    headers = {"Accept": "application/json", "Authorization": f"Basic {auth_token}"}
+    try:
+        resp = requests.get(
+            f"https://api.sandbox.midtrans.com/v2/{order_id}/status",
+            headers=headers,
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            return resp.json().get("transaction_status", "pending")
+    except Exception:
+        pass
+    return "pending"
+
 
 # ==========================================
 # STATE MANAGEMENT
 # ==========================================
 def init_state():
+    default_users = {
+        "rina.sari@email.com": {
+            "name": "Rina Sari",
+            "email": "rina.sari@email.com",
+            "phone": "0812-3456-7890",
+            "password_hash": hash_password("123456"),
+            "provider": "email",
+            "address_label": "Kost Mawar",
+            "address_full": "Jl. Margonda Raya No.12, Depok, Jawa Barat 16424",
+            "payment_default": "GoPay / QRIS",
+            "diet_pref": ["High Protein"],
+        }
+    }
     defaults = {
+        "is_authenticated": False,
+        "auth_provider": "email",
+        "registered_users": default_users,
         "page": "home",
         "favorites": {1, 2},
         "cart": [],
+        "pending_payment": None,
         "selected_catering_id": 1,
         "selected_menu_id": 101,
         "review_target": {"menu": "Paket Rendah Kalori B", "catering": "NutriBox Catering"},
@@ -428,15 +583,7 @@ def init_state():
         "reviews": list(DEFAULT_REVIEWS),
         "active_orders": list(DEFAULT_ACTIVE_ORDERS),
         "history_orders": list(DEFAULT_HISTORY_ORDERS),
-        "user_profile": {
-            "name": "Rina Sari",
-            "email": "rina.sari@email.com",
-            "address_label": "Kost Mawar",
-            "address_full": "Jl. Margonda Raya No.12, Depok, Jawa Barat 16424",
-            "payment_default": "OVO",
-            "diet_pref": ["High Protein"],
-        },
-        "profile_subview": None,
+        "user_profile": dict(default_users["rina.sari@email.com"]),
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -445,22 +592,30 @@ def init_state():
 
 init_state()
 
+# Sinkronisasi otomatis jika user login lewat st.login() OIDC Google
+if hasattr(st, "user") and getattr(st.user, "is_logged_in", False) and not st.session_state.is_authenticated:
+    g_email = getattr(st.user, "email", "google.user@gmail.com")
+    g_name = getattr(st.user, "name", "Pengguna Google")
+    st.session_state.is_authenticated = True
+    st.session_state.auth_provider = "google"
+    st.session_state.user_profile.update(
+        {
+            "name": g_name,
+            "email": g_email,
+            "provider": "google",
+        }
+    )
+
 # ==========================================
 # CUSTOM CSS (TEMA DAPUR KOS.ID)
 # ==========================================
 st.markdown(
     """
 <style>
-:root {
-    --primary: #15421F;
-    --primary-light: #1d5a2a;
-    --primary-lighter: #e8f5e9;
-    --accent: #8BC34A;
-}
 .block-container {
     padding-top: 1.2rem;
     padding-bottom: 3rem;
-    max-width: 820px;
+    max-width: 840px;
 }
 .dk-header {
     background: linear-gradient(135deg, #15421F 0%, #1d5a2a 100%);
@@ -482,6 +637,15 @@ st.markdown(
     font-size: 0.85rem;
     opacity: 0.9;
     margin-top: 4px;
+}
+.auth-hero {
+    background: linear-gradient(135deg, #15421F 0%, #2E7D32 100%);
+    color: white;
+    padding: 28px 24px;
+    border-radius: 18px;
+    text-align: center;
+    margin-bottom: 20px;
+    box-shadow: 0 6px 20px rgba(21, 66, 31, 0.2);
 }
 .promo-box {
     border-radius: 14px;
@@ -555,6 +719,14 @@ st.markdown(
     font-size: 0.75rem;
     font-weight: 700;
 }
+.payment-box {
+    background: #F8F9FA;
+    border: 2px dashed #15421F;
+    border-radius: 14px;
+    padding: 20px;
+    text-align: center;
+    margin: 14px 0;
+}
 .profile-banner {
     background: linear-gradient(135deg, #15421F, #2E7D32);
     color: white;
@@ -622,15 +794,144 @@ def toggle_favorite(cat_id: int):
         st.toast("Ditambahkan ke favorit ❤️")
 
 
+def logout_user():
+    st.session_state.is_authenticated = False
+    st.session_state.page = "home"
+    if hasattr(st, "user") and getattr(st.user, "is_logged_in", False):
+        st.logout()
+    st.rerun()
+
+
+# ==========================================
+# HALAMAN AUTENTIKASI (LOGIN / REGISTER / GOOGLE)
+# ==========================================
+def render_auth_page():
+    st.markdown(
+        """
+        <div class="auth-hero">
+            <div style="font-size:2rem;font-weight:800;letter-spacing:-0.5px;">
+                Dapur<span style="color:#8BC34A;">Kos</span>.id 🥗
+            </div>
+            <p style="margin:6px 0 0 0;font-size:0.92rem;opacity:0.92;">
+                Catering Berlangganan Sehat, Praktis, & Ramah Kantong Mahasiswa
+            </p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # Bagian Sign in with Google
+    with st.container(border=True):
+        st.markdown("#### 🚀 Masuk Cepat dengan Akun Google")
+        if is_google_oidc_configured():
+            if st.button("🔵 Sign in with Google", key="btn_google_oidc", type="primary", use_container_width=True):
+                st.login("google")
+        else:
+            st.caption(
+                "Mode Uji Coba Aktif (Kredensial Google OAuth di `secrets.toml` belum diisi). "
+                "Klik tombol di bawah untuk simulasi login Google 1-klik:"
+            )
+            g_col1, g_col2 = st.columns([2, 1])
+            with g_col1:
+                sim_google_email = st.text_input(
+                    "Email Google Simulasi",
+                    value="rina.sari@gmail.com",
+                    label_visibility="collapsed",
+                    key="sim_g_email",
+                )
+            with g_col2:
+                if st.button("🔵 Masuk via Google", key="btn_google_sim", type="primary", use_container_width=True):
+                    clean_email = sim_google_email.strip() or "pengguna.kos@gmail.com"
+                    derived_name = clean_email.split("@")[0].replace(".", " ").title()
+                    st.session_state.is_authenticated = True
+                    st.session_state.auth_provider = "google"
+                    st.session_state.user_profile.update(
+                        {
+                            "name": derived_name,
+                            "email": clean_email,
+                            "provider": "google",
+                        }
+                    )
+                    st.toast(f"Selamat datang, {derived_name}! 👋")
+                    st.rerun()
+
+    # Bagian Login & Register Manual
+    tab_login, tab_reg = st.tabs(["🔑 Masuk dengan Email", "📝 Daftar Akun Baru"])
+
+    with tab_login:
+        with st.form("login_form"):
+            email_in = st.text_input("Email", value="rina.sari@email.com", placeholder="nama@email.com")
+            pass_in = st.text_input("Kata Sandi", value="123456", type="password", placeholder="Masukkan kata sandi")
+            st.caption("💡 Akun demo bawaan: `rina.sari@email.com` | Sandi: `123456`")
+            submit_login = st.form_submit_button("Masuk ke DapurKos.id", type="primary", use_container_width=True)
+
+            if submit_login:
+                user_rec = st.session_state.registered_users.get(email_in.strip().lower())
+                if user_rec and user_rec["password_hash"] == hash_password(pass_in):
+                    st.session_state.is_authenticated = True
+                    st.session_state.auth_provider = "email"
+                    st.session_state.user_profile = dict(user_rec)
+                    st.toast(f"Berhasil masuk sebagai {user_rec['name']}!")
+                    st.rerun()
+                else:
+                    st.error("Email atau kata sandi tidak sesuai. Silakan periksa kembali atau daftar akun baru.")
+
+    with tab_reg:
+        with st.form("register_form"):
+            r_name = st.text_input("Nama Lengkap", placeholder="Contoh: Budi Santoso")
+            r_email = st.text_input("Alamat Email", placeholder="budi@email.com")
+            r_phone = st.text_input("Nomor WhatsApp", placeholder="0812-xxxx-xxxx")
+            r_addr_lbl = st.text_input("Nama Kost / Asrama", value="Kost Putra Melati")
+            r_addr_full = st.text_input("Alamat Lengkap Pengiriman", value="Jl. Margonda Raya No.20, Depok")
+            rc1, rc2 = st.columns(2)
+            with rc1:
+                r_pass = st.text_input("Buat Kata Sandi", type="password")
+            with rc2:
+                r_pass2 = st.text_input("Ulangi Kata Sandi", type="password")
+
+            submit_reg = st.form_submit_button("Daftar & Masuk Sekarang", type="primary", use_container_width=True)
+            if submit_reg:
+                em_clean = r_email.strip().lower()
+                if not r_name.strip() or not em_clean or not r_pass:
+                    st.error("Nama lengkap, email, dan kata sandi wajib diisi.")
+                elif r_pass != r_pass2:
+                    st.error("Konfirmasi kata sandi tidak cocok.")
+                elif em_clean in st.session_state.registered_users:
+                    st.error("Email tersebut sudah terdaftar. Silakan masuk di tab sebelahnya.")
+                else:
+                    new_user = {
+                        "name": r_name.strip(),
+                        "email": em_clean,
+                        "phone": r_phone.strip() or "0812-0000-0000",
+                        "password_hash": hash_password(r_pass),
+                        "provider": "email",
+                        "address_label": r_addr_lbl.strip() or "Kost Saya",
+                        "address_full": r_addr_full.strip() or "Depok, Jawa Barat",
+                        "payment_default": "GoPay / QRIS",
+                        "diet_pref": ["High Protein"],
+                    }
+                    st.session_state.registered_users[em_clean] = new_user
+                    st.session_state.user_profile = dict(new_user)
+                    st.session_state.is_authenticated = True
+                    st.session_state.auth_provider = "email"
+                    st.toast("🎉 Pendaftaran berhasil! Selamat datang di DapurKos.id.")
+                    st.rerun()
+
+
+# ==========================================
+# HEADER & NAVIGASI UTAMA
+# ==========================================
 def render_top_shell():
     prof = st.session_state.user_profile
+    badge_login = "🔵 Google Account" if prof.get("provider") == "google" else "✉️ Akun Terdaftar"
+
     st.markdown(
         f"""
         <div class="dk-header">
-            <div style="display:flex;justify-content:space-between;align-items:center;">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
                 <div class="dk-brand">Dapur<span>Kos</span>.id</div>
-                <div style="font-size:0.8rem;background:rgba(255,255,255,0.15);padding:4px 10px;border-radius:12px;">
-                    Halo, {prof['name'].split()[0]} 👋
+                <div style="font-size:0.78rem;background:rgba(255,255,255,0.16);padding:4px 12px;border-radius:14px;">
+                    {badge_login} · Halo, <b>{prof['name'].split()[0]}</b> 👋
                 </div>
             </div>
             <div class="dk-loc">📍 {prof['address_label']}, {prof['address_full']}</div>
@@ -653,9 +954,12 @@ def render_top_shell():
     ]
     cols = st.columns(len(nav_items))
     for idx, (page_key, label) in enumerate(nav_items):
-        is_current = st.session_state.page == page_key or (
-            page_key == "home" and st.session_state.page in ("detail", "menu_detail")
-        ) or (page_key == "orders" and st.session_state.page == "review")
+        is_current = (
+            st.session_state.page == page_key
+            or (page_key == "home" and st.session_state.page in ("detail", "menu_detail"))
+            or (page_key == "cart" and st.session_state.page == "payment")
+            or (page_key == "orders" and st.session_state.page == "review")
+        )
         with cols[idx]:
             if st.button(
                 label,
@@ -692,7 +996,6 @@ def render_catering_card(c: dict, prefix: str):
 # HALAMAN 1: BERANDA (HOME)
 # ==========================================
 def render_home():
-    # Search Bar & Filter Shortcut
     c_search, c_sugg, c_btn = st.columns([3, 2, 1])
     with c_search:
         q = st.text_input(
@@ -718,7 +1021,6 @@ def render_home():
         if st.button(f"🔍 Cari '{target_q}' di Halaman Pencarian →", key="home_exec_search", type="primary"):
             navigate_to("filter", filter_query=target_q)
 
-    # Promo Banner
     st.markdown("### 🎁 Promo Spesial")
     p1, p2, p3 = st.columns(3)
     with p1:
@@ -752,7 +1054,6 @@ def render_home():
             unsafe_allow_html=True,
         )
 
-    # Kategori Diet
     st.markdown("### 🥗 Kategori Diet")
     cat_labels = [f"{icon} {name}" for name, icon in DIET_CATEGORIES]
     current_idx = next(
@@ -770,13 +1071,8 @@ def render_home():
     chosen_cat = selected_label.split(" ", 1)[1]
     st.session_state.home_category = chosen_cat
 
-    # Filter populer berdasarkan chip kategori
-    if chosen_cat == "Semua":
-        popular_list = CATERINGS[:4]
-    else:
-        popular_list = [c for c in CATERINGS if chosen_cat in c["badges"]]
+    popular_list = CATERINGS[:4] if chosen_cat == "Semua" else [c for c in CATERINGS if chosen_cat in c["badges"]]
 
-    # Catering Populer
     h_pop1, h_pop2 = st.columns([4, 1])
     with h_pop1:
         st.markdown("### Catering Populer 🔥")
@@ -792,7 +1088,6 @@ def render_home():
             with cols[i % 2]:
                 render_catering_card(c, prefix="home_pop")
 
-    # Terdekat dari Kamu
     h_near1, h_near2 = st.columns([4, 1])
     with h_near1:
         st.markdown("### Terdekat dari Kamu 📍")
@@ -866,7 +1161,6 @@ def render_filter():
             st.session_state.filter_dist = 5
             st.rerun()
 
-    # Proses filtering
     q_low = query.strip().lower()
     required_tags = []
     if dairy_free:
@@ -878,7 +1172,6 @@ def render_filter():
 
     results = []
     for c in CATERINGS:
-        # Match query di nama catering, badge, atau nama menu
         if q_low:
             in_name = q_low in c["name"].lower()
             in_badge = any(q_low in b.lower() for b in c["badges"])
@@ -886,12 +1179,10 @@ def render_filter():
             if not (in_name or in_badge or in_menu):
                 continue
 
-        # Match diet category
         if selected_diets and "Semua" not in selected_diets:
             if not any(b in selected_diets for b in c["badges"]):
                 continue
 
-        # Match allergen/special needs
         if required_tags:
             cat_all_tags = set(c["badges"])
             for m in c["menus"]:
@@ -901,11 +1192,7 @@ def render_filter():
 
         if halal_cert and not c.get("halal", True):
             continue
-        if c["price"] > max_price:
-            continue
-        if c["rating"] < min_rating:
-            continue
-        if c["distance"] > max_dist:
+        if c["price"] > max_price or c["rating"] < min_rating or c["distance"] > max_dist:
             continue
 
         results.append(c)
@@ -998,7 +1285,6 @@ def render_menu_detail():
     st.caption(f"Oleh **{c['name']}**")
     st.write(m["desc"])
 
-    # Informasi Nutrisi
     st.markdown("#### 📊 Informasi Nilai Gizi (per porsi)")
     n1, n2, n3, n4 = st.columns(4)
     nutrition_items = [
@@ -1014,13 +1300,11 @@ def render_menu_detail():
                 unsafe_allow_html=True,
             )
 
-    # Tag Alergen & Diet
     st.markdown("#### 🏷️ Tag Alergen & Diet")
     safe_html = "".join(f'<span class="badge-pill">✅ {t}</span>' for t in m["tags"])
     warn_html = "".join(f'<span class="badge-warn">⚠️ {a}</span>' for a in m["allergens"])
     st.markdown(safe_html + warn_html, unsafe_allow_html=True)
 
-    # Pilih Durasi Langganan
     st.markdown("#### 📅 Pilih Durasi Langganan")
     dur_options = [
         f"{d['label']} — {format_rupiah(round(m['price'] * d['discount'] * d['days']))}"
@@ -1029,7 +1313,7 @@ def render_menu_detail():
     chosen_dur_str = st.radio(
         "Durasi Paket",
         dur_options,
-        index=2,  # Default: 7 Hari
+        index=2,
         label_visibility="collapsed",
         key=f"dur_radio_{m['id']}",
     )
@@ -1076,7 +1360,6 @@ def render_cart():
             navigate_to("home")
         return
 
-    # Daftar item di keranjang
     for idx, item in enumerate(st.session_state.cart):
         with st.container(border=True):
             ic1, ic2, ic3 = st.columns([1, 3, 1])
@@ -1092,28 +1375,32 @@ def render_cart():
                     st.toast("Item dihapus dari keranjang")
                     st.rerun()
 
-    st.markdown("### 📅 Jadwal Pengiriman")
+    st.markdown("### 📅 Jadwal & Catatan Pengiriman")
     jc1, jc2 = st.columns(2)
     with jc1:
         start_date = st.date_input("Tanggal Mulai", value=datetime.now().date() + timedelta(days=1))
     with jc2:
         delivery_slot = st.selectbox("Jam Kirim", ["06:00 - 08:00 WIB", "11:00 - 13:00 WIB", "17:00 - 19:00 WIB"])
 
+    order_notes = st.text_input("Catatan untuk Dapur (Opsional)", placeholder="Contoh: Tanpa sambal, titip di pos satpam...")
+
     st.markdown("### 📍 Alamat Pengiriman")
     prof = st.session_state.user_profile
     with st.container(border=True):
-        st.markdown(f"**{prof['address_label']}**")
+        st.markdown(f"**{prof['address_label']}** · `{prof.get('phone', '0812-0000-0000')}`")
         st.caption(prof["address_full"])
 
-    st.markdown("### 💳 Metode Pembayaran")
-    payment_method = st.radio(
-        "Pilih Metode Pembayaran",
-        ["OVO", "GoPay", "DANA", "Transfer BCA"],
-        horizontal=True,
+    st.markdown("### 💳 Pilih Metode Pembayaran")
+    channel_names = list(PAYMENT_CHANNELS.keys())
+    default_ch_idx = channel_names.index(prof["payment_default"]) if prof.get("payment_default") in channel_names else 0
+    selected_channel = st.radio(
+        "Saluran Pembayaran",
+        channel_names,
+        index=default_ch_idx,
         label_visibility="collapsed",
     )
+    st.caption(f"ℹ️ {PAYMENT_CHANNELS[selected_channel]['desc']}")
 
-    # Ringkasan Pembayaran
     subtotal = sum(item["total"] for item in st.session_state.cart)
     delivery_fee = 5000
     discount = round(subtotal * 0.05)
@@ -1136,25 +1423,145 @@ def render_cart():
         t1.markdown("#### Total Bayar")
         t2.markdown(f"#### {format_rupiah(grand_total)}")
 
-    if st.button("✅ Konfirmasi Pesanan", key="btn_checkout", type="primary", use_container_width=True):
-        for idx, item in enumerate(st.session_state.cart):
-            new_order = {
-                "order_id": f"#DK-{datetime.now().strftime('%Y%m%d')}-{100 + len(st.session_state.active_orders) + idx}",
-                "status": "Diproses",
-                "step": 2,
-                "menu_name": item["menu"]["name"],
-                "catering_name": item["catering"]["name"],
-                "duration_label": item["duration"]["label"],
-                "progress_text": f"Mulai {start_date.strftime('%d %b %Y')} ({delivery_slot}) · {payment_method}",
-                "total": item["total"],
-                "img": item["menu"]["img"],
+    if st.button("💳 Lanjut ke Pembayaran", key="btn_proceed_payment", type="primary", use_container_width=True):
+        order_id = f"DK-{datetime.now().strftime('%Y%m%d')}-{random.randint(1000, 9999)}"
+        snap_items = [
+            {
+                "id": str(item["menu"]["id"]),
+                "price": int(item["total"]),
+                "quantity": 1,
+                "name": f"{item['menu']['name']} ({item['duration']['label']})"[:50],
             }
-            st.session_state.active_orders.insert(0, new_order)
+            for item in st.session_state.cart
+        ]
+        snap_items.append({"id": "DELIVERY", "price": delivery_fee, "quantity": 1, "name": "Ongkos Kirim"})
+        if discount > 0:
+            snap_items.append({"id": "DISCOUNT", "price": -discount, "quantity": 1, "name": "Diskon Langganan 5%"})
 
-        st.session_state.cart = []
-        st.balloons()
-        st.toast("🎉 Pesanan berhasil dibuat!")
-        navigate_to("orders")
+        pg_resp = create_midtrans_transaction(
+            order_id=order_id,
+            gross_amount=grand_total,
+            customer_name=prof["name"],
+            customer_email=prof["email"],
+            customer_phone=prof.get("phone", "081200000000"),
+            enabled_payments=PAYMENT_CHANNELS[selected_channel]["enabled_payments"],
+            items=snap_items,
+        )
+
+        st.session_state.pending_payment = {
+            "order_id": order_id,
+            "channel": selected_channel,
+            "grand_total": grand_total,
+            "start_date": start_date.strftime("%d %b %Y"),
+            "delivery_slot": delivery_slot,
+            "notes": order_notes.strip() or "-",
+            "cart_snapshot": list(st.session_state.cart),
+            "gateway": pg_resp,
+        }
+        navigate_to("payment")
+
+
+# ==========================================
+# HALAMAN 5B: GATEWAY PEMBAYARAN (GOPAY / QRIS / VA)
+# ==========================================
+def finalize_paid_order(pending: dict):
+    for idx, item in enumerate(pending["cart_snapshot"]):
+        new_order = {
+            "order_id": f"#{pending['order_id']}-{idx + 1}",
+            "status": "Diproses",
+            "step": 2,
+            "menu_name": item["menu"]["name"],
+            "catering_name": item["catering"]["name"],
+            "duration_label": item["duration"]["label"],
+            "progress_text": f"Mulai {pending['start_date']} ({pending['delivery_slot']})",
+            "total": item["total"],
+            "payment_method": pending["channel"],
+            "img": item["menu"]["img"],
+        }
+        st.session_state.active_orders.insert(0, new_order)
+
+    st.session_state.cart = []
+    st.session_state.pending_payment = None
+    st.balloons()
+    st.toast("🎉 Pembayaran terverifikasi! Pesanan diteruskan ke dapur katering.")
+    navigate_to("orders")
+
+
+def render_payment_gateway():
+    pending = st.session_state.pending_payment
+    if not pending:
+        navigate_to("cart")
+        return
+
+    if st.button("← Kembali ke Keranjang", key="pay_back_cart"):
+        navigate_to("cart")
+
+    gw = pending["gateway"]
+    st.markdown("## 💳 Selesaikan Pembayaran")
+
+    with st.container(border=True):
+        c1, c2 = st.columns([2, 1])
+        with c1:
+            st.caption("Nomor Transaksi")
+            st.markdown(f"**{pending['order_id']}**")
+            st.caption(f"Metode: **{pending['channel']}**")
+        with c2:
+            st.caption("Total Tagihan")
+            st.markdown(f"### {format_rupiah(pending['grand_total'])}")
+
+        # Jika terhubung ke Midtrans Snap Live Sandbox
+        if gw.get("mode") == "midtrans_live_sandbox" and gw.get("redirect_url"):
+            st.success("✅ Sesi pembayaran Midtrans Snap Sandbox berhasil dibuat.")
+            st.link_button(
+                "🌐 Buka Halaman Pembayaran Midtrans (GoPay / QRIS / VA)",
+                url=gw["redirect_url"],
+                type="primary",
+                use_container_width=True,
+            )
+            st.caption("Setelah menyelesaikan pembayaran di halaman Midtrans, klik tombol cek status di bawah:")
+            if st.button("🔄 Cek Status Pembayaran (API Midtrans)", type="primary", use_container_width=True):
+                tx_status = check_midtrans_status(pending["order_id"])
+                if tx_status in ("settlement", "capture"):
+                    finalize_paid_order(pending)
+                else:
+                    st.warning(f"Status transaksi saat ini: `{tx_status}`. Selesaikan pembayaran terlebih dahulu.")
+        else:
+            # Tampilan Simulator Pembayaran Interaktif (GoPay / QRIS / VA)
+            st.info(
+                "🧪 **Mode Simulator Pembayaran Sandbox** — Siap digunakan untuk uji coba tanpa akun merchant. "
+                "Untuk transaksi Midtrans nyata, tambahkan `MIDTRANS_SERVER_KEY` di `.streamlit/secrets.toml`."
+            )
+            if "Virtual Account" in pending["channel"]:
+                st.markdown(
+                    f"""
+                    <div class="payment-box">
+                        <div style="font-size:0.85rem;color:#495057;">Nomor Virtual Account Pembayaran</div>
+                        <div style="font-size:1.6rem;font-weight:800;color:#15421F;letter-spacing:1.5px;margin:8px 0;">
+                            {gw.get('va_number')}
+                        </div>
+                        <div style="font-size:0.78rem;color:#6C757D;">a.n. PT DapurKos Indonesia</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(
+                    f"""
+                    <div class="payment-box">
+                        <div style="font-size:0.9rem;font-weight:700;color:#15421F;margin-bottom:6px;">
+                            Scan QRIS / Deeplink {pending['channel']}
+                        </div>
+                        <div style="font-size:2.6rem;margin:6px 0;">📱💳</div>
+                        <div style="font-family:monospace;font-size:0.85rem;background:#E9ECEF;display:inline-block;padding:4px 12px;border-radius:8px;">
+                            REF: {gw.get('qris_ref')}
+                        </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+            if st.button("✅ Simulasikan Pembayaran Berhasil", key="btn_sim_paid", type="primary", use_container_width=True):
+                finalize_paid_order(pending)
 
 
 # ==========================================
@@ -1170,9 +1577,12 @@ def render_orders():
         for o in st.session_state.active_orders:
             with st.container(border=True):
                 oh1, oh2 = st.columns([3, 1])
-                oh1.caption(f"**{o['order_id']}**")
+                oh1.caption(f"**{o['order_id']}** · 💳 {o.get('payment_method', 'GoPay / QRIS')}")
                 badge_cls = "status-active" if o["status"] == "Diproses" else "status-shipping"
-                oh2.markdown(f'<div style="text-align:right;"><span class="{badge_cls}">{o["status"]}</span></div>', unsafe_allow_html=True)
+                oh2.markdown(
+                    f'<div style="text-align:right;"><span class="{badge_cls}">{o["status"]}</span></div>',
+                    unsafe_allow_html=True,
+                )
 
                 st.progress(o["step"] / 4, text=f"Tahap Pengiriman: {o['step']} dari 4 ({o['status']})")
 
@@ -1295,25 +1705,29 @@ def render_favorites():
 # ==========================================
 def render_profile():
     prof = st.session_state.user_profile
-    initials = "".join(p[0].upper() for p in prof["name"].split()[:2])
+    initials = "".join(p[0].upper() for p in prof["name"].split()[:2]) or "DK"
+    provider_label = "Terhubung dengan Google" if prof.get("provider") == "google" else "Akun Email DapurKos.id"
 
     st.markdown(
         f"""
         <div class="profile-banner">
             <div class="avatar-circle">{initials}</div>
             <div style="font-size:1.2rem;font-weight:700;">{prof['name']}</div>
-            <div style="font-size:0.85rem;opacity:0.85;">{prof['email']}</div>
+            <div style="font-size:0.85rem;opacity:0.9;">{prof['email']}</div>
+            <div style="font-size:0.75rem;margin-top:6px;background:rgba(255,255,255,0.18);display:inline-block;padding:3px 12px;border-radius:12px;">
+                {provider_label}
+            </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    with st.expander("👤 Edit Profil"):
+    with st.expander("👤 Edit Profil & Nomor WhatsApp"):
         new_name = st.text_input("Nama Lengkap", value=prof["name"])
-        new_email = st.text_input("Email", value=prof["email"])
+        new_phone = st.text_input("Nomor WhatsApp", value=prof.get("phone", "0812-3456-7890"))
         if st.button("Simpan Profil", key="save_prof", type="primary"):
-            st.session_state.user_profile["name"] = new_name
-            st.session_state.user_profile["email"] = new_email
+            st.session_state.user_profile["name"] = new_name.strip() or prof["name"]
+            st.session_state.user_profile["phone"] = new_phone.strip()
             st.toast("Profil diperbarui!")
             st.rerun()
 
@@ -1327,11 +1741,9 @@ def render_profile():
             st.rerun()
 
     with st.expander("💳 Metode Pembayaran Utama"):
-        pay_def = st.selectbox(
-            "Metode Default",
-            ["OVO", "GoPay", "DANA", "Transfer BCA"],
-            index=["OVO", "GoPay", "DANA", "Transfer BCA"].index(prof["payment_default"]),
-        )
+        ch_keys = list(PAYMENT_CHANNELS.keys())
+        cur_idx = ch_keys.index(prof["payment_default"]) if prof.get("payment_default") in ch_keys else 0
+        pay_def = st.selectbox("Metode Default", ch_keys, index=cur_idx)
         if st.button("Simpan Metode Pembayaran", key="save_pay"):
             st.session_state.user_profile["payment_default"] = pay_def
             st.toast(f"Metode pembayaran utama diatur ke {pay_def}")
@@ -1351,31 +1763,28 @@ def render_profile():
         if st.button("❤️ Favorit Saya", key="prof_favs", use_container_width=True):
             navigate_to("favorites")
 
-    with st.expander("❓ Pusat Bantuan & Tentang DapurKos.id"):
-        st.write(
-            "**DapurKos.id** adalah platform catering berlangganan sehat yang dirancang khusus untuk mahasiswa dan penghuni kos."
-        )
-        st.write("📞 Layanan Pelanggan: `cs@dapurkos.id` | WhatsApp: `0812-0000-2026`")
-
-    if st.button("🚪 Keluar dari Akun", key="prof_logout", use_container_width=True):
-        st.toast("Berhasil keluar dari akun (mode demo)")
+    st.markdown("")
+    if st.button("🚪 Keluar dari Akun (Logout)", key="prof_logout", type="primary", use_container_width=True):
+        logout_user()
 
 
 # ==========================================
 # ROUTER UTAMA
 # ==========================================
-render_top_shell()
-
-page_map = {
-    "home": render_home,
-    "filter": render_filter,
-    "detail": render_detail,
-    "menu_detail": render_menu_detail,
-    "cart": render_cart,
-    "orders": render_orders,
-    "review": render_review,
-    "favorites": render_favorites,
-    "profile": render_profile,
-}
-
-page_map.get(st.session_state.page, render_home)()
+if not st.session_state.is_authenticated:
+    render_auth_page()
+else:
+    render_top_shell()
+    page_map = {
+        "home": render_home,
+        "filter": render_filter,
+        "detail": render_detail,
+        "menu_detail": render_menu_detail,
+        "cart": render_cart,
+        "payment": render_payment_gateway,
+        "orders": render_orders,
+        "review": render_review,
+        "favorites": render_favorites,
+        "profile": render_profile,
+    }
+    page_map.get(st.session_state.page, render_home)()
