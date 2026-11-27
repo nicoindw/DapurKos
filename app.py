@@ -25,7 +25,7 @@ def hash_password(raw_password: str) -> str:
 
 
 def get_google_oauth_config() -> dict:
-    """Membaca kredensial Google OAuth dari st.secrets dan memvalidasi format Client ID."""
+    """Membaca kredensial Google OAuth dari st.secrets (mendukung format [auth.google] maupun root)."""
     try:
         client_id = st.secrets.get("GOOGLE_CLIENT_ID", "")
         client_secret = st.secrets.get("GOOGLE_CLIENT_SECRET", "")
@@ -36,24 +36,14 @@ def get_google_oauth_config() -> dict:
         if not client_id and "auth" in st.secrets:
             auth_sec = st.secrets["auth"]
             if "redirect_uri" in auth_sec:
+                # Hapus suffix /oauth2callback jika memakai format lama agar cocok dengan root app
                 redirect_uri = auth_sec["redirect_uri"].replace("/oauth2callback", "")
             if "google" in auth_sec:
                 client_id = auth_sec["google"].get("client_id", "")
                 client_secret = auth_sec["google"].get("client_secret", "")
-
-        client_id = client_id.strip()
-        client_secret = client_secret.strip()
-        if (
-            not client_id.endswith(".apps.googleusercontent.com")
-            or "ISI_DENGAN" in client_id
-            or "TEMPEL_" in client_id
-        ):
-            client_id = ""
-            client_secret = ""
-
         return {
-            "client_id": client_id,
-            "client_secret": client_secret,
+            "client_id": client_id.strip(),
+            "client_secret": client_secret.strip(),
             "redirect_uri": redirect_uri.strip().rstrip("/"),
         }
     except Exception:
@@ -69,7 +59,6 @@ def build_google_auth_url(role: str) -> str:
         "scope": "openid email profile",
         "state": f"dapurkos_{role}",
         "prompt": "select_account",
-        "access_type": "online",
     }
     return f"https://accounts.google.com/o/oauth2/v2/auth?{urllib.parse.urlencode(params)}"
 
@@ -102,7 +91,7 @@ def exchange_google_code(code: str) -> dict:
 
 
 # ==========================================
-# PAYMENT GATEWAY HELPERS (MIDTRANS SNAP)
+# PAYMENT GATEWAY HELPERS (MIDTRANS SNAP & IRIS)
 # ==========================================
 def get_midtrans_server_key() -> str:
     try:
@@ -124,7 +113,7 @@ def create_midtrans_transaction(
     va_number = f"88010{random.randint(1000000000, 9999999999)}"
     qris_ref = f"QRIS-DK-{random.randint(100000, 999999)}"
 
-    if not server_key or "XXXX" in server_key:
+    if not server_key:
         return {
             "mode": "sandbox_simulator",
             "order_id": order_id,
@@ -179,7 +168,7 @@ def create_midtrans_transaction(
 
 def check_midtrans_status(order_id: str) -> str:
     server_key = get_midtrans_server_key()
-    if not server_key or "XXXX" in server_key:
+    if not server_key:
         return "pending"
     auth_token = base64.b64encode(f"{server_key}:".encode("utf-8")).decode("utf-8")
     try:
@@ -432,7 +421,7 @@ INITIAL_UNIFIED_ORDERS = [
         "total": 210000,
         "payment_method": "GoPay",
         "payment_status": "Lunas (Terverifikasi)",
-        "status": "Aktif",
+        "status": "Aktif",  # Baru | Aktif | Selesai
         "daily_status": "Sedang Dimasak",
         "img": "https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=400&h=300&fit=crop",
     },
@@ -452,7 +441,7 @@ INITIAL_UNIFIED_ORDERS = [
         "start_date": "16 Nov 2026",
         "notes": "Tanpa bawang bombay mentah.",
         "total": 490000,
-        "payment_method": "Virtual Account (BCA / Mandiri / BRI / BNI)",
+        "payment_method": "Virtual Account BCA",
         "payment_status": "Lunas (Terverifikasi)",
         "status": "Aktif",
         "daily_status": "Sedang Dikirim",
@@ -474,7 +463,7 @@ INITIAL_UNIFIED_ORDERS = [
         "start_date": "29 Nov 2026",
         "notes": "Tolong tanpa sambal dan tanpa kacang ya Kak.",
         "total": 492800,
-        "payment_method": "QRIS (Semua E-Wallet & M-Banking)",
+        "payment_method": "QRIS",
         "payment_status": "Lunas (Terverifikasi)",
         "status": "Baru",
         "daily_status": "Menunggu Konfirmasi Mitra",
@@ -608,8 +597,7 @@ def init_state():
     }
     defaults = {
         "authenticated": False,
-        "role": "pembeli",
-        "show_google_picker": False,
+        "role": "pembeli",  # "pembeli" | "mitra"
         "customers": default_customers,
         "partners": INITIAL_PARTNERS,
         "active_customer": dict(default_customers["rina.sari@email.com"]),
@@ -918,7 +906,7 @@ def render_unified_auth():
 
     _, center, _ = st.columns([0.5, 2.4, 0.5])
     with center:
-        # 1. Pilih Peran Akun
+        # Pemilih Peran (Pembeli vs Mitra Katering)
         st.markdown("#### 1️⃣ Pilih Peran Akun")
         role_choice = st.radio(
             "Masuk sebagai:",
@@ -928,84 +916,38 @@ def render_unified_auth():
         )
         selected_role = "mitra" if "Mitra" in role_choice else "pembeli"
 
-        # 2. Masuk dengan Google (Pilih Akun Terlebih Dahulu)
+        # Sign in with Google (OAuth 2.0 Langsung + Fallback Simulasi)
         with st.container(border=True):
-            st.markdown("#### 2️⃣ Masuk dengan Akun Google")
+            st.markdown("#### 2️⃣ Masuk Cepat dengan Google")
             g_cfg = get_google_oauth_config()
-
             if g_cfg["client_id"] and g_cfg["client_secret"]:
                 auth_url = build_google_auth_url(selected_role)
                 st.link_button(
-                    f"🔵 Pilih Akun Google & Masuk ({'Mitra' if selected_role == 'mitra' else 'Pembeli'})",
+                    f"🔵 Lanjutkan dengan Akun Google ({'Mitra' if selected_role == 'mitra' else 'Pembeli'})",
                     url=auth_url,
                     type="primary",
                     use_container_width=True,
                 )
-                st.caption("Kamu akan diarahkan ke halaman Google untuk memilih akun terlebih dahulu.")
             else:
-                if not st.session_state.show_google_picker:
-                    if st.button(
-                        f"🔵 Pilih Akun Google ({'Mitra' if selected_role == 'mitra' else 'Pembeli'})",
-                        type="primary",
-                        use_container_width=True,
-                    ):
-                        st.session_state.show_google_picker = True
+                st.caption(
+                    "Kredensial `GOOGLE_CLIENT_ID` belum diisi di Secrets. "
+                    "Gunakan simulasi Google 1-klik di bawah untuk langsung masuk:"
+                )
+                default_sim = "ibu.ani@dapurkos.id" if selected_role == "mitra" else "rina.sari@gmail.com"
+                gc1, gc2 = st.columns([2, 1])
+                with gc1:
+                    sim_email = st.text_input("Email Google", value=default_sim, label_visibility="collapsed")
+                with gc2:
+                    if st.button("🔵 Masuk Google", type="primary", use_container_width=True):
+                        em = sim_email.strip() or default_sim
+                        nm = em.split("@")[0].replace(".", " ").title()
+                        if selected_role == "mitra":
+                            login_as_partner(em, nm, provider="google")
+                        else:
+                            login_as_customer(em, nm, provider="google")
                         st.rerun()
-                else:
-                    st.markdown("**Pilih akun Google untuk melanjutkan ke DapurKos.id:**")
-                    if selected_role == "pembeli":
-                        saved_accounts = [
-                            ("Rina Sari", "rina.sari@email.com"),
-                            ("Nicolas Indra Dewa", "nicodewa@students.unnes.ac.id"),
-                            ("Nadia Putri", "nadia.putri@gmail.com"),
-                        ]
-                        for c_em, c_data in st.session_state.customers.items():
-                            if not any(em == c_em for _, em in saved_accounts):
-                                saved_accounts.append((c_data["name"], c_em))
-                    else:
-                        saved_accounts = [
-                            (f"{p['owner']} ({p['name']})", p["email"])
-                            for p in st.session_state.partners.values()
-                        ]
 
-                    for acc_name, acc_email in saved_accounts:
-                        col_info, col_btn = st.columns([3, 1.2])
-                        with col_info:
-                            st.markdown(f"**👤 {acc_name}**  \n`{acc_email}`")
-                        with col_btn:
-                            if st.button("Pilih Akun", key=f"gpick_{selected_role}_{acc_email}", use_container_width=True):
-                                st.session_state.show_google_picker = False
-                                if selected_role == "mitra":
-                                    login_as_partner(acc_email, acc_name.split(" (")[0], provider="google")
-                                else:
-                                    login_as_customer(acc_email, acc_name, provider="google")
-                                st.rerun()
-
-                    st.divider()
-                    with st.form("custom_google_account_form"):
-                        st.markdown("**➕ Gunakan akun Google lain**")
-                        new_g_name = st.text_input("Nama Tampilan Google", placeholder="Contoh: Budi Santoso")
-                        new_g_email = st.text_input("Alamat Email Google", placeholder="contoh@gmail.com")
-                        fc1, fc2 = st.columns(2)
-                        with fc1:
-                            if st.form_submit_button("Lanjutkan dengan Akun Ini", type="primary", use_container_width=True):
-                                if new_g_email.strip():
-                                    em = new_g_email.strip().lower()
-                                    nm = new_g_name.strip() or em.split("@")[0].replace(".", " ").title()
-                                    st.session_state.show_google_picker = False
-                                    if selected_role == "mitra":
-                                        login_as_partner(em, nm, provider="google")
-                                    else:
-                                        login_as_customer(em, nm, provider="google")
-                                    st.rerun()
-                                else:
-                                    st.error("Masukkan alamat email Google terlebih dahulu.")
-                        with fc2:
-                            if st.form_submit_button("Batal", use_container_width=True):
-                                st.session_state.show_google_picker = False
-                                st.rerun()
-
-        # 3. Login & Register Manual
+        # Login & Register Manual
         tab_in, tab_up = st.tabs(["🔑 Masuk dengan Email & Sandi", "📝 Daftar Akun Baru"])
 
         with tab_in:
@@ -1158,7 +1100,6 @@ def render_unified_topbar():
             st.rerun()
         if st.button("🚪 Keluar (Logout)", key="logout_btn", use_container_width=True):
             st.session_state.authenticated = False
-            st.session_state.show_google_picker = False
             st.query_params.clear()
             st.rerun()
 
@@ -1301,18 +1242,10 @@ def cust_filter():
         gf_chk = ac2.checkbox("Bebas Gluten (Gluten-Free)", value=st.session_state.filter_gluten_free)
         hl_chk = ac2.checkbox("Halal Certified", value=st.session_state.filter_halal)
 
-        st.session_state.filter_dairy_free = df_chk
-        st.session_state.filter_nut_free = nf_chk
-        st.session_state.filter_gluten_free = gf_chk
-        st.session_state.filter_halal = hl_chk
-
         sc1, sc2, sc3 = st.columns(3)
         min_r = sc1.slider("Rating Minimum", 1.0, 5.0, float(st.session_state.filter_rating), 0.5)
         max_p = sc2.slider("Harga Maks/hari", 15000, 100000, int(st.session_state.filter_price), 5000)
         max_d = sc3.slider("Jarak Maks (km)", 1, 15, int(st.session_state.filter_dist), 1)
-        st.session_state.filter_rating = min_r
-        st.session_state.filter_price = max_p
-        st.session_state.filter_dist = max_d
 
     req_tags = []
     if df_chk:
@@ -1325,8 +1258,6 @@ def cust_filter():
     results = []
     ql = q.strip().lower()
     for p in st.session_state.partners.values():
-        if hl_chk and not p.get("halal", True):
-            continue
         if ql:
             if not (
                 ql in p["name"].lower()
@@ -1533,7 +1464,7 @@ def finalize_customer_payment(pending: dict):
             "total": item["total"],
             "payment_method": pending["channel"],
             "payment_status": "Lunas (Terverifikasi)",
-            "status": "Baru",
+            "status": "Baru",  # Langsung masuk ke tab 'Baru' di dashboard Mitra!
             "daily_status": "Menunggu Konfirmasi Mitra",
             "img": item["menu"]["img"],
         }
@@ -1611,7 +1542,7 @@ def cust_orders():
                     f"<span class='badge-blue'>{o['daily_status']}</span> · 💳 {o['payment_method']}",
                     unsafe_allow_html=True,
                 )
-                prog = max(0.05, o["current_day"] / max(1, o["duration_days"]))
+                prog = max(0.1, o["current_day"] / max(1, o["duration_days"]))
                 st.progress(prog, text=f"Progres Langganan: Hari ke-{o['current_day']} dari {o['duration_days']} hari")
                 c1, c2 = st.columns([1, 4])
                 c1.image(o["img"], use_container_width=True)
@@ -1684,8 +1615,6 @@ def cust_profile():
         af = st.text_area("Alamat Lengkap", value=cust["address_full"])
         if st.form_submit_button("Simpan Perubahan", type="primary"):
             cust.update({"name": nm, "phone": ph, "address_label": al, "address_full": af})
-            if cust["email"] in st.session_state.customers:
-                st.session_state.customers[cust["email"]].update(cust)
             st.toast("Profil diperbarui!")
             st.rerun()
 
@@ -1781,9 +1710,6 @@ def mitra_dashboard():
         st.bar_chart(df, color="#15421F", height=240)
         if baru:
             st.warning(f"🔔 Ada **{len(baru)} pesanan baru** dari pembeli menunggu konfirmasi!")
-            if st.button("Proses Pesanan Baru →", type="primary", use_container_width=True):
-                st.session_state.mitra_page = "orders"
-                st.rerun()
 
 
 def mitra_orders():
@@ -1862,8 +1788,6 @@ def mitra_orders():
                         st.rerun()
 
     with t3:
-        if not selesai:
-            st.info("Belum ada riwayat pesanan selesai.")
         for o in selesai:
             with st.container(border=True):
                 st.markdown(f"**{o['order_id']}** · ✅ Selesai · **{o['menu_name']}** ({o['customer_name']})")
@@ -1962,9 +1886,7 @@ def mitra_finance():
     with st.container(border=True):
         st.markdown("### 🏦 Tarik Saldo ke Rekening / E-Wallet")
         c1, c2, c3 = st.columns([1.2, 1.5, 1.3])
-        bank_opts = ["BCA", "Mandiri", "BRI", "BNI", "GoPay", "OVO", "DANA"]
-        def_b = bank_opts.index(partner["bank_name"]) if partner["bank_name"] in bank_opts else 0
-        dest_ch = c1.selectbox("Tujuan", bank_opts, index=def_b)
+        dest_ch = c1.selectbox("Tujuan", ["BCA", "Mandiri", "BRI", "BNI", "GoPay", "OVO", "DANA"])
         dest_acc = c2.text_input("Nomor Rekening / E-Wallet", value=partner["bank_account"])
         max_w = max(50000, partner["balance_available"])
         wd_amt = c3.number_input("Nominal (Rp)", 50000, max_w, min(500000, max_w), 50000)
