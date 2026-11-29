@@ -1,10 +1,15 @@
 import base64
 import hashlib
+import hmac
 import json
 import math
 import random
+import secrets
+import time
 import urllib.parse
-from datetime import datetime, timedelta
+import uuid
+from datetime import datetime, timedelta, timezone
+from html import escape as esc
 import gspread
 from google.oauth2.service_account import Credentials
 import pandas as pd
@@ -49,7 +54,7 @@ SHEET_SCHEMAS = {
         "customer_email", "customer_name", "customer_phone", "address",
         "dest_lat", "dest_lon", "distance_km", "duration_days", "current_day",
         "delivery_slot", "start_date", "notes", "total", "payment_method",
-        "payment_status", "status", "daily_status", "img",
+        "payment_status", "status", "daily_status", "img", "pay_url", "last_advance",
     ],
     "reviews": ["id", "partner_id", "customer", "menu", "rating", "date", "text", "reply"],
     "payouts": ["partner_id", "date", "ref", "dest", "amount", "status"],
@@ -63,41 +68,81 @@ def is_gsheet_configured() -> bool:
         return False
 
 
+def _ensure_worksheets(ss):
+    """Pastikan semua tab ada & header lengkap (kolom baru ditambahkan di kanan). Dijalankan sekali per proses."""
+    existing = {ws.title: ws for ws in ss.worksheets()}
+    for name, headers in SHEET_SCHEMAS.items():
+        ws = existing.get(name)
+        if ws is None:
+            ws = ss.add_worksheet(title=name, rows=1000, cols=len(headers))
+            ws.update([headers], "A1", value_input_option="RAW")
+            continue
+        first = ws.row_values(1)
+        if first != headers and (not first or headers[: len(first)] == first):
+            if ws.col_count < len(headers):
+                ws.add_cols(len(headers) - ws.col_count)
+            ws.update([headers], "A1", value_input_option="RAW")
+
+
+@st.cache_resource(ttl=3000, show_spinner=False)
+def _open_spreadsheet():
+    """Membuka spreadsheet SEKALI per proses (di-cache) — bukan di setiap interaksi."""
+    sa_info = dict(st.secrets["gcp_service_account"])
+    if "private_key" in sa_info and isinstance(sa_info["private_key"], str):
+        sa_info["private_key"] = sa_info["private_key"].replace("\\n", "\n").strip()
+    creds = Credentials.from_service_account_info(sa_info, scopes=GSHEET_SCOPES)
+    client = gspread.authorize(creds)
+    ss = client.open_by_url(st.secrets["GSHEET_URL"].strip())
+    _ensure_worksheets(ss)
+    return ss
+
+
+@st.cache_resource(show_spinner=False)
+def _ws_registry() -> dict:
+    return {}
+
+
 def get_gsheet_spreadsheet():
-    """Membuka spreadsheet Google Sheets menggunakan kredensial Service Account."""
+    """Mengambil spreadsheet (cached). Mengembalikan None bila belum dikonfigurasi / gagal."""
     if not is_gsheet_configured():
         st.session_state.gsheet_error = (
             "`GSHEET_URL` atau `[gcp_service_account]` belum diatur di Secrets Streamlit Cloud."
         )
         return None
     try:
-        sa_info = dict(st.secrets["gcp_service_account"])
-        if "private_key" in sa_info and isinstance(sa_info["private_key"], str):
-            sa_info["private_key"] = sa_info["private_key"].replace("\\n", "\n").strip()
-        creds = Credentials.from_service_account_info(sa_info, scopes=GSHEET_SCOPES)
-        client = gspread.authorize(creds)
-        ss = client.open_by_url(st.secrets["GSHEET_URL"].strip())
-        st.session_state.gsheet_error = ""
-        return ss
+        return _open_spreadsheet()
     except Exception as e:
         st.session_state.gsheet_error = f"Koneksi kredensial Google Sheets gagal ({type(e).__name__}): {e}"
         return None
 
 
 def get_or_create_worksheet(ss, sheet_name: str):
-    """Mengambil worksheet berdasarkan nama atau membuatnya otomatis jika belum ada."""
-    headers = SHEET_SCHEMAS[sheet_name]
-    try:
-        ws = ss.worksheet(sheet_name)
-    except gspread.WorksheetNotFound:
-        ws = ss.add_worksheet(title=sheet_name, rows=1000, cols=len(headers))
-        ws.update([headers], "A1", value_input_option="RAW")
-        return ws
+    reg = _ws_registry()
+    if sheet_name not in reg:
+        reg[sheet_name] = ss.worksheet(sheet_name)
+    return reg[sheet_name]
 
-    existing_first_row = ws.row_values(1)
-    if not existing_first_row:
-        ws.update([headers], "A1", value_input_option="RAW")
-    return ws
+
+@st.cache_data(ttl=15, show_spinner=False)
+def _fetch_all_records(_ss) -> dict:
+    """Membaca SEMUA tab dengan 1 panggilan API. Semua nilai berupa teks (angka 0 di depan HP tidak hilang)."""
+    names = list(SHEET_SCHEMAS.keys())
+    res = _ss.values_batch_get(names)
+    out = {}
+    for name, vr in zip(names, res.get("valueRanges", [])):
+        vals = vr.get("values", [])
+        if not vals:
+            out[name] = []
+            continue
+        header = vals[0]
+        recs = []
+        for row in vals[1:]:
+            row = list(row) + [""] * (len(header) - len(row))
+            recs.append(dict(zip(header, row)))
+        out[name] = recs
+    for name in names:
+        out.setdefault(name, [])
+    return out
 
 
 def _parse_json_list(val) -> list:
@@ -137,34 +182,130 @@ def _parse_int(val, default=0) -> int:
         return default
 
 
-def write_sheet_rows(sheet_name: str, dict_rows: list):
-    """Menyimpan daftar dictionary ke worksheet Google Sheets secara aman."""
+SHEET_KEYS = {
+    "customers": "email", "partners": "id", "menus": "id",
+    "orders": "order_id", "reviews": "id", "payouts": "ref",
+}
+
+
+def _serialize_row(item: dict, headers: list) -> list:
+    row = []
+    for col in headers:
+        v = item.get(col, "")
+        if isinstance(v, (list, dict)):
+            row.append(json.dumps(v, ensure_ascii=False))
+        elif isinstance(v, bool):
+            row.append("TRUE" if v else "FALSE")
+        elif v is None:
+            row.append("")
+        else:
+            row.append(str(v))
+    return row
+
+
+def _snapshot_source(sheet_name: str) -> list:
+    if sheet_name == "customers":
+        return list(st.session_state.customers.values())
+    if sheet_name == "partners":
+        return list(st.session_state.partners.values())
+    if sheet_name == "menus":
+        out = []
+        for p in st.session_state.partners.values():
+            for m in p.get("menus", []):
+                mc = dict(m)
+                mc["partner_id"] = p["id"]
+                out.append(mc)
+        return out
+    return list(getattr(st.session_state, sheet_name))
+
+
+def _rebuild_snapshots():
+    """Catat kondisi data saat terakhir dimuat. Penyimpanan hanya menulis baris yang BERUBAH dibanding snapshot ini."""
+    snap = {}
+    for sheet, headers in SHEET_SCHEMAS.items():
+        ki = headers.index(SHEET_KEYS[sheet])
+        snap[sheet] = {}
+        for item in _snapshot_source(sheet):
+            row = _serialize_row(item, headers)
+            snap[sheet][row[ki]] = row
+    st.session_state.db_snap = snap
+
+
+def write_sheet_rows(sheet_name: str, dict_rows: list) -> bool:
+    """Upsert per baris (tanpa ws.clear()). Hanya baris yang diubah sesi ini yang ditulis,
+    sehingga data milik pengguna lain tidak tertimpa oleh salinan lama di sesi ini."""
+    if not is_gsheet_configured():
+        return False
+    if not st.session_state.get("db_ok"):
+        msg = (
+            "Penyimpanan dibatalkan karena data terbaru belum berhasil dimuat dari Google Sheets "
+            "(mencegah data tertimpa). Tekan 🔄 Sync lalu coba lagi."
+        )
+        st.session_state.gsheet_error = msg
+        st.error(msg)
+        return False
     ss = get_gsheet_spreadsheet()
     if ss is None:
-        return
+        return False
     try:
-        ws = get_or_create_worksheet(ss, sheet_name)
         headers = SHEET_SCHEMAS[sheet_name]
-        matrix = [headers]
+        ki = headers.index(SHEET_KEYS[sheet_name])
+        snap = st.session_state.db_snap.setdefault(sheet_name, {})
+        changed = []
         for item in dict_rows:
-            row = []
-            for col in headers:
-                v = item.get(col, "")
-                if isinstance(v, list):
-                    row.append(json.dumps(v, ensure_ascii=False))
-                elif isinstance(v, bool):
-                    row.append("TRUE" if v else "FALSE")
-                elif v is None:
-                    row.append("")
-                else:
-                    row.append(v)
-            matrix.append(row)
-        ws.clear()
-        ws.update(matrix, "A1", value_input_option="RAW")
+            row = _serialize_row(item, headers)
+            if row[ki] and snap.get(row[ki]) != row:
+                changed.append(row)
+        if not changed:
+            return True
+
+        ws = get_or_create_worksheet(ss, sheet_name)
+        existing_keys = ws.col_values(ki + 1)
+        index = {k: i + 1 for i, k in enumerate(existing_keys) if i > 0 and k}
+        updates, appends = [], []
+        for row in changed:
+            pos = index.get(row[ki])
+            if pos:
+                updates.append({"range": f"{sheet_name}!A{pos}", "values": [row]})
+            else:
+                appends.append(row)
+        if updates:
+            ss.values_batch_update(body={"valueInputOption": "RAW", "data": updates})
+        if appends:
+            ws.append_rows(appends, value_input_option="RAW")
+        for row in changed:
+            snap[row[ki]] = row
+        _fetch_all_records.clear()
         st.session_state.gsheet_error = ""
+        return True
     except Exception as e:
         st.session_state.gsheet_error = f"Gagal menyimpan ke tab '{sheet_name}' ({type(e).__name__}): {e}"
         st.error(st.session_state.gsheet_error)
+        return False
+
+
+def delete_sheet_row(sheet_name: str, key_value) -> bool:
+    """Hapus satu baris berdasarkan kunci uniknya (dipakai untuk hapus menu)."""
+    if not is_gsheet_configured() or not st.session_state.get("db_ok"):
+        return False
+    ss = get_gsheet_spreadsheet()
+    if ss is None:
+        return False
+    try:
+        headers = SHEET_SCHEMAS[sheet_name]
+        ki = headers.index(SHEET_KEYS[sheet_name])
+        ws = get_or_create_worksheet(ss, sheet_name)
+        for i, k in enumerate(ws.col_values(ki + 1)):
+            if i > 0 and k == str(key_value):
+                ws.delete_rows(i + 1)
+                break
+        st.session_state.db_snap.get(sheet_name, {}).pop(str(key_value), None)
+        _fetch_all_records.clear()
+        return True
+    except Exception as e:
+        st.session_state.gsheet_error = f"Gagal menghapus data di tab '{sheet_name}' ({type(e).__name__}): {e}"
+        st.error(st.session_state.gsheet_error)
+        return False
 
 
 def save_customers_to_db():
@@ -197,17 +338,19 @@ def save_payouts_to_db():
     write_sheet_rows("payouts", st.session_state.payouts)
 
 
-def load_all_from_db() -> bool:
-    """Memuat seluruh data terbaru dari Google Sheets ke dalam session_state dengan proteksi error."""
+def load_all_from_db(force: bool = False) -> bool:
+    """Memuat data dari Google Sheets (1 panggilan API, cache 15 dtk). force=True untuk data paling baru."""
     ss = get_gsheet_spreadsheet()
     if ss is None:
         return False
 
     try:
+        if force:
+            _fetch_all_records.clear()
+        data = _fetch_all_records(ss)
         # 1. Customers
-        ws_c = get_or_create_worksheet(ss, "customers")
         customers = {}
-        for r in ws_c.get_all_records():
+        for r in data["customers"]:
             em = str(r.get("email", "")).strip().lower()
             if em:
                 customers[em] = {
@@ -225,9 +368,8 @@ def load_all_from_db() -> bool:
                 }
 
         # 2. Partners
-        ws_p = get_or_create_worksheet(ss, "partners")
         partners = {}
-        for r in ws_p.get_all_records():
+        for r in data["partners"]:
             pid = _parse_int(r.get("id"), 0)
             if pid > 0:
                 partners[pid] = {
@@ -257,8 +399,7 @@ def load_all_from_db() -> bool:
                 }
 
         # 3. Menus
-        ws_m = get_or_create_worksheet(ss, "menus")
-        for r in ws_m.get_all_records():
+        for r in data["menus"]:
             mid = _parse_int(r.get("id"), 0)
             pid = _parse_int(r.get("partner_id"), 0)
             if mid > 0 and pid in partners:
@@ -281,9 +422,8 @@ def load_all_from_db() -> bool:
                 )
 
         # 4. Orders
-        ws_o = get_or_create_worksheet(ss, "orders")
         orders = []
-        for r in ws_o.get_all_records():
+        for r in data["orders"]:
             oid = str(r.get("order_id", "")).strip()
             if oid:
                 orders.append(
@@ -310,14 +450,15 @@ def load_all_from_db() -> bool:
                         "payment_status": str(r.get("payment_status", "")),
                         "status": str(r.get("status", "Baru")),
                         "daily_status": str(r.get("daily_status", "Menunggu Konfirmasi Mitra")),
+                        "pay_url": str(r.get("pay_url", "")),
+                        "last_advance": str(r.get("last_advance", "")),
                         "img": str(r.get("img", "")) or DEFAULT_COVER_IMG,
                     }
                 )
 
         # 5. Reviews
-        ws_r = get_or_create_worksheet(ss, "reviews")
         reviews = []
-        for r in ws_r.get_all_records():
+        for r in data["reviews"]:
             rid = _parse_int(r.get("id"), 0)
             if rid > 0:
                 reviews.append(
@@ -334,9 +475,8 @@ def load_all_from_db() -> bool:
                 )
 
         # 6. Payouts
-        ws_w = get_or_create_worksheet(ss, "payouts")
         payouts = []
-        for r in ws_w.get_all_records():
+        for r in data["payouts"]:
             ref = str(r.get("ref", "")).strip()
             if ref:
                 payouts.append(
@@ -356,6 +496,8 @@ def load_all_from_db() -> bool:
         st.session_state.reviews = reviews
         st.session_state.payouts = payouts
         st.session_state.gsheet_error = ""
+        _rebuild_snapshots()
+        st.session_state.db_ok = True
 
         if st.session_state.active_customer:
             cur_em = st.session_state.active_customer.get("email", "")
@@ -449,8 +591,28 @@ def get_partner_distance_to_customer(partner: dict) -> float:
 # ==========================================
 # SECURITY & OAUTH 2.0 GOOGLE HELPERS
 # ==========================================
+PBKDF2_ITERATIONS = 200_000
+
+
 def hash_password(raw_password: str) -> str:
-    return hashlib.sha256(raw_password.encode("utf-8")).hexdigest()
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", raw_password.encode("utf-8"), bytes.fromhex(salt), PBKDF2_ITERATIONS).hex()
+    return f"pbkdf2${PBKDF2_ITERATIONS}${salt}${dk}"
+
+
+def verify_password(raw_password: str, stored: str) -> bool:
+    """Mendukung format baru (PBKDF2+salt) dan hash SHA-256 lama (akan di-upgrade saat login)."""
+    if not stored:
+        return False
+    if stored.startswith("pbkdf2$"):
+        try:
+            _, iters, salt, dk = stored.split("$")
+            calc = hashlib.pbkdf2_hmac("sha256", raw_password.encode("utf-8"), bytes.fromhex(salt), int(iters)).hex()
+            return hmac.compare_digest(calc, dk)
+        except Exception:
+            return False
+    legacy = hashlib.sha256(raw_password.encode("utf-8")).hexdigest()
+    return hmac.compare_digest(legacy, stored)
 
 
 def get_google_oauth_config() -> dict:
@@ -483,6 +645,26 @@ def get_google_oauth_config() -> dict:
         return {"client_id": "", "client_secret": "", "redirect_uri": ""}
 
 
+def make_oauth_state(role: str) -> str:
+    """State bertanda tangan HMAC (tahan terhadap pemalsuan; tidak butuh session karena redirect = sesi baru)."""
+    payload = f"{role}.{int(time.time())}.{secrets.token_hex(6)}"
+    key = (get_google_oauth_config().get("client_secret") or "dapurkos").encode()
+    sig = hmac.new(key, payload.encode(), hashlib.sha256).hexdigest()[:24]
+    return f"{payload}.{sig}"
+
+
+def parse_oauth_state(state: str):
+    try:
+        role, ts, nonce, sig = str(state).split(".")
+        key = (get_google_oauth_config().get("client_secret") or "dapurkos").encode()
+        expected = hmac.new(key, f"{role}.{ts}.{nonce}".encode(), hashlib.sha256).hexdigest()[:24]
+        if not hmac.compare_digest(sig, expected) or abs(time.time() - int(ts)) > 3600:
+            return None
+        return role if role in ("pembeli", "mitra") else None
+    except Exception:
+        return None
+
+
 def build_google_auth_url(role: str) -> str:
     cfg = get_google_oauth_config()
     params = {
@@ -490,7 +672,7 @@ def build_google_auth_url(role: str) -> str:
         "redirect_uri": cfg["redirect_uri"],
         "response_type": "code",
         "scope": "openid email profile",
-        "state": f"dapurkos_{role}",
+        "state": make_oauth_state(role),
         "prompt": "select_account",
         "access_type": "online",
     }
@@ -626,6 +808,36 @@ def check_midtrans_status(order_id: str) -> str:
     return "pending"
 
 
+def check_midtrans_payment(order_id: str, expected_amount: int) -> str:
+    """'paid' hanya jika settlement/capture + fraud_status accept + nominal sama persis. Selain itu status mentah Midtrans."""
+    server_key = get_midtrans_server_key()
+    if not server_key or "XXXX" in server_key:
+        return "pending"
+    is_sandbox = server_key.startswith("SB-")
+    status_url = (
+        f"https://api.sandbox.midtrans.com/v2/{order_id}/status"
+        if is_sandbox
+        else f"https://api.midtrans.com/v2/{order_id}/status"
+    )
+    auth_token = base64.b64encode(f"{server_key}:".encode("utf-8")).decode("utf-8")
+    try:
+        resp = requests.get(
+            status_url,
+            headers={"Accept": "application/json", "Authorization": f"Basic {auth_token}"},
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            ts = data.get("transaction_status", "pending")
+            if ts in ("settlement", "capture") and data.get("fraud_status", "accept") == "accept":
+                gross = _parse_int(data.get("gross_amount"), -1)
+                return "paid" if gross == int(expected_amount) else "amount_mismatch"
+            return ts
+    except Exception:
+        pass
+    return "pending"
+
+
 # ==========================================
 # KONFIGURASI REFERENSI STATIS APLIKASI
 # ==========================================
@@ -713,6 +925,10 @@ def init_state():
         "reviews": [],
         "payouts": [],
         "oauth_error": "",
+        "db_ok": False,
+        "db_snap": {},
+        "switch_target": None,
+        "auth_method": "",
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -745,11 +961,15 @@ def login_as_customer(email: str, name: str, provider: str = "email"):
         }
         save_customers_to_db()
     else:
+        if provider == "google" and st.session_state.customers[em].get("provider") != "google":
+            # Pemilik email terbukti lewat Google: hapus sandi lama agar tidak bisa dipakai pihak yang mendaftar duluan.
+            st.session_state.customers[em]["password_hash"] = ""
         st.session_state.customers[em]["provider"] = provider
         save_customers_to_db()
     st.session_state.active_customer = dict(st.session_state.customers[em])
     st.session_state.role = "pembeli"
     st.session_state.authenticated = True
+    st.session_state.auth_method = "google" if provider == "google" else "password"
     st.session_state.cust_page = "home"
 
 
@@ -758,6 +978,8 @@ def login_as_partner(email: str, name: str, provider: str = "email"):
     em = email.strip().lower()
     existing = next((p for p in st.session_state.partners.values() if p["email"].lower() == em), None)
     if existing:
+        if provider == "google" and existing.get("provider") != "google":
+            existing["password_hash"] = ""
         existing["provider"] = provider
         st.session_state.active_partner_id = existing["id"]
         save_partners_to_db()
@@ -793,17 +1015,21 @@ def login_as_partner(email: str, name: str, provider: str = "email"):
         save_partners_to_db()
     st.session_state.role = "mitra"
     st.session_state.authenticated = True
+    st.session_state.auth_method = "google" if provider == "google" else "password"
     st.session_state.mitra_page = "dashboard"
 
 
 # Tangkap callback Google OAuth 2.0 jika URL memiliki ?code=...
 if "code" in st.query_params and not st.session_state.authenticated:
     auth_code = st.query_params.get("code")
-    oauth_state = st.query_params.get("state", "dapurkos_pembeli")
-    target_role = "mitra" if "mitra" in oauth_state else "pembeli"
+    target_role = parse_oauth_state(st.query_params.get("state", ""))
     st.query_params.clear()
     try:
+        if target_role is None:
+            raise ValueError("State login tidak valid atau kedaluwarsa. Silakan coba lagi.")
         profile = exchange_google_code(auth_code)
+        if not profile.get("email_verified", False):
+            raise ValueError("Email Google belum terverifikasi.")
         g_email = profile.get("email", "")
         g_name = profile.get("name", "Pengguna Google")
         if g_email:
@@ -942,6 +1168,37 @@ div.stButton > button[kind="primary"]:hover {
 # ==========================================
 # GENERAL HELPERS
 # ==========================================
+WIB = timezone(timedelta(hours=7))
+
+
+def today_wib():
+    """Tanggal hari ini di WIB (server Streamlit Cloud berjalan di UTC)."""
+    return datetime.now(WIB).date()
+
+
+def parse_order_date(text: str):
+    for fmt in ("%Y-%m-%d", "%d %b %Y"):
+        try:
+            return datetime.strptime(str(text).strip(), fmt).date()
+        except Exception:
+            continue
+    return None
+
+
+def order_started(o: dict) -> bool:
+    d = parse_order_date(o.get("start_date", ""))
+    return d is None or d <= today_wib()
+
+
+def find_order(order_id: str):
+    return next((o for o in st.session_state.orders if o["order_id"] == order_id), None)
+
+
+def _midtrans_id(order_id: str) -> str:
+    """'#DK-20261129-AB12CD34-2' -> 'DK-20261129-AB12CD34' (ID transaksi Midtrans)."""
+    return str(order_id).lstrip("#").rsplit("-", 1)[0]
+
+
 def format_rupiah(amount: int) -> str:
     return f"Rp{amount:,.0f}".replace(",", ".")
 
@@ -961,7 +1218,7 @@ def get_menu(partner_id, menu_id):
     p = get_partner(partner_id)
     if not p or not p.get("menus"):
         return None
-    return next((m for m in p["menus"] if m["id"] == menu_id), p["menus"][0])
+    return next((m for m in p["menus"] if m["id"] == menu_id), None)
 
 
 def recalculate_partner_rating(partner_id: int):
@@ -1000,6 +1257,10 @@ def render_unified_auth():
 
     if st.session_state.gsheet_error:
         st.warning(f"⚠️ **Status Database Google Sheets:** {st.session_state.gsheet_error}")
+        if is_gsheet_configured() and not st.session_state.db_ok:
+            if st.button("🔄 Coba muat ulang database"):
+                load_all_from_db(force=True)
+                st.rerun()
 
     if st.session_state.oauth_error:
         st.error(st.session_state.oauth_error)
@@ -1047,7 +1308,10 @@ def render_unified_auth():
                             (p for p in st.session_state.partners.values() if p["email"].lower() == em_clean),
                             None,
                         )
-                        if found_p and found_p["password_hash"] == hash_password(in_pass):
+                        if found_p and verify_password(in_pass, found_p["password_hash"]):
+                            if not found_p["password_hash"].startswith("pbkdf2$"):
+                                found_p["password_hash"] = hash_password(in_pass)
+                                save_partners_to_db()
                             st.session_state.active_partner_id = found_p["id"]
                             st.session_state.role = "mitra"
                             st.session_state.authenticated = True
@@ -1056,7 +1320,10 @@ def render_unified_auth():
                             st.error("Akun Mitra Katering tidak ditemukan atau kata sandi salah.")
                     else:
                         found_c = st.session_state.customers.get(em_clean)
-                        if found_c and found_c["password_hash"] == hash_password(in_pass):
+                        if found_c and verify_password(in_pass, found_c["password_hash"]):
+                            if not found_c["password_hash"].startswith("pbkdf2$"):
+                                found_c["password_hash"] = hash_password(in_pass)
+                                save_customers_to_db()
                             st.session_state.active_customer = dict(found_c)
                             st.session_state.role = "pembeli"
                             st.session_state.authenticated = True
@@ -1074,7 +1341,7 @@ def render_unified_auth():
                     c_addr_full = st.text_input("Alamat Lengkap Kos", placeholder="Jalan, nomor, kelurahan, kota")
                     c_pass = st.text_input("Buat Kata Sandi", type="password", placeholder="Minimal 6 karakter")
                     if st.form_submit_button("Daftar sebagai Pembeli", type="primary", use_container_width=True):
-                        load_all_from_db()
+                        load_all_from_db(force=True)
                         em = c_email.strip().lower()
                         if not c_name.strip() or not em or not c_pass:
                             st.error("Nama, email, dan kata sandi wajib diisi.")
@@ -1110,7 +1377,7 @@ def render_unified_auth():
                     p_acc = st.text_input("Nomor Rekening / No. HP & Atas Nama", placeholder="Nomor rekening a.n. Nama")
                     p_pass = st.text_input("Buat Kata Sandi", type="password", placeholder="Minimal 6 karakter")
                     if st.form_submit_button("Daftar sebagai Mitra Katering", type="primary", use_container_width=True):
-                        load_all_from_db()
+                        load_all_from_db(force=True)
                         em = p_email.strip().lower()
                         if not p_store.strip() or not em or not p_pass:
                             st.error("Nama katering, email, dan kata sandi wajib diisi.")
@@ -1154,6 +1421,114 @@ def render_unified_auth():
 # ==========================================
 # TOP BAR TERPADU (SWITCH MODE, SINKRONISASI & LOGOUT)
 # ==========================================
+def is_google_session() -> bool:
+    return st.session_state.get("auth_method") == "google"
+
+
+def _current_identity_email() -> str:
+    if st.session_state.role == "mitra":
+        p = get_partner(st.session_state.active_partner_id)
+        if p:
+            return p["email"].strip().lower()
+    c = st.session_state.active_customer
+    return c["email"].strip().lower() if c else ""
+
+
+def _find_partner_by_email(em: str):
+    return next((p for p in st.session_state.partners.values() if p["email"].strip().lower() == em), None)
+
+
+def _activate_customer(em: str):
+    st.session_state.active_customer = dict(st.session_state.customers[em])
+    st.session_state.role = "pembeli"
+    st.session_state.cust_page = "home"
+    st.session_state.switch_target = None
+
+
+def _activate_partner(pid):
+    st.session_state.active_partner_id = pid
+    st.session_state.role = "mitra"
+    st.session_state.mitra_page = "dashboard"
+    st.session_state.switch_target = None
+
+
+def request_role_switch():
+    """Pindah peran hanya jika identitas terbukti (login Google) atau sandi akun tujuan diverifikasi.
+    Sebelumnya cukup mencocokkan email, sehingga akun orang lain bisa diambil alih."""
+    load_all_from_db(force=True)
+    em = _current_identity_email()
+    if not em:
+        st.toast("Identitas akun tidak ditemukan. Silakan login ulang.")
+        return
+    if st.session_state.role == "mitra":
+        if em not in st.session_state.customers:
+            src = _find_partner_by_email(em) or {}
+            st.session_state.customers[em] = {
+                "email": em,
+                "name": src.get("owner", "Pengguna"),
+                "phone": src.get("phone", ""),
+                "password_hash": src.get("password_hash", ""),
+                "provider": src.get("provider", "email"),
+                "address_label": "Kos Saya",
+                "address_full": "",
+                "lat": DEFAULT_COORDS[0],
+                "lon": DEFAULT_COORDS[1],
+                "payment_default": "GoPay",
+                "diet_pref": [],
+            }
+            save_customers_to_db()
+            _activate_customer(em)
+        elif is_google_session():
+            _activate_customer(em)
+        else:
+            st.session_state.switch_target = "pembeli"
+    else:
+        acct = _find_partner_by_email(em)
+        if acct is None:
+            st.session_state.active_partner_id = None
+            st.session_state.role = "mitra"
+            st.session_state.mitra_page = "dashboard"
+            st.session_state.switch_target = None
+        elif is_google_session():
+            _activate_partner(acct["id"])
+        else:
+            st.session_state.switch_target = "mitra"
+    st.rerun()
+
+
+def render_switch_prompt():
+    target = st.session_state.get("switch_target")
+    if not target:
+        return
+    label = "Mitra Katering" if target == "mitra" else "Pembeli"
+    em = _current_identity_email()
+    acct = _find_partner_by_email(em) if target == "mitra" else st.session_state.customers.get(em)
+    with st.container(border=True):
+        st.markdown(
+            f"🔐 **Verifikasi akun {label}** — email ini sudah punya akun {label}. "
+            "Masukkan kata sandi akun tersebut untuk berpindah."
+        )
+        if acct is not None and not acct.get("password_hash"):
+            st.info("Akun tujuan dibuat lewat Google. Keluar, lalu masuk dengan tombol Google untuk berpindah peran.")
+        with st.form("switch_verify_form", clear_on_submit=True):
+            pw = st.text_input(f"Kata sandi akun {label}", type="password")
+            c1, c2 = st.columns(2)
+            ok = c1.form_submit_button("Verifikasi & Pindah", type="primary", use_container_width=True)
+            cancel = c2.form_submit_button("Batal", use_container_width=True)
+        if cancel:
+            st.session_state.switch_target = None
+            st.rerun()
+        if ok:
+            if acct is not None and verify_password(pw, acct.get("password_hash", "")):
+                if target == "mitra":
+                    _activate_partner(acct["id"])
+                else:
+                    _activate_customer(em)
+                st.rerun()
+            else:
+                st.error("Kata sandi salah.")
+
+
 def render_unified_topbar():
     if st.session_state.gsheet_error:
         st.warning(f"⚠️ **Status Database Google Sheets:** {st.session_state.gsheet_error}")
@@ -1163,8 +1538,8 @@ def render_unified_topbar():
         partner = get_partner(st.session_state.active_partner_id)
         if partner:
             loc_txt = partner["loc"] if partner["loc"] else "Alamat dapur belum diatur"
-            title_line = f"🏪 {partner['name']} (PIC: {partner['owner']})"
-            sub_line = f"📍 {loc_txt} (Radius {partner['max_radius']} km) · ⭐ {partner['rating']} · {'🟢 Buka' if partner['is_open'] else '🔴 Tutup'}"
+            title_line = f"🏪 {esc(partner['name'])} (PIC: {esc(partner['owner'])})"
+            sub_line = f"📍 {esc(loc_txt)} (Radius {partner['max_radius']} km) · ⭐ {partner['rating']} · {'🟢 Buka' if partner['is_open'] else '🔴 Tutup'}"
         else:
             title_line = "🏪 Akun Mitra Katering"
             sub_line = "Lengkapi profil dapur untuk mulai mengelola katering"
@@ -1172,8 +1547,8 @@ def render_unified_topbar():
     else:
         cust = st.session_state.active_customer or {"name": "Pengguna", "address_label": "", "address_full": ""}
         addr_txt = f"{cust['address_label']}, {cust['address_full']}".strip(", ") or "Alamat kos belum diatur"
-        title_line = f"👋 Halo, {cust['name']}"
-        sub_line = f"📍 {addr_txt}"
+        title_line = f"👋 Halo, {esc(cust['name'])}"
+        sub_line = f"📍 {esc(addr_txt)}"
         role_label = "MODE PEMBELI"
 
     col_left, col_right = st.columns([3.7, 1.5])
@@ -1194,28 +1569,12 @@ def render_unified_topbar():
     with col_right:
         switch_lbl = "🛍️ Pindah ke Pembeli" if is_mitra else "👨‍🍳 Pindah ke Mitra"
         if st.button(switch_lbl, key="switch_role_btn", use_container_width=True):
-            load_all_from_db()
-            if is_mitra:
-                partner = get_partner(st.session_state.active_partner_id)
-                if not st.session_state.active_customer and partner:
-                    login_as_customer(partner["email"], partner["owner"], provider=partner.get("provider", "email"))
-                else:
-                    st.session_state.role = "pembeli"
-            else:
-                cust = st.session_state.active_customer
-                if cust:
-                    existing_p = next(
-                        (p for p in st.session_state.partners.values() if p["email"].lower() == cust["email"].lower()),
-                        None,
-                    )
-                    st.session_state.active_partner_id = existing_p["id"] if existing_p else None
-                st.session_state.role = "mitra"
-            st.rerun()
+            request_role_switch()
 
         b_sync, b_out = st.columns(2)
         with b_sync:
             if st.button("🔄 Sync", key="sync_db_btn", use_container_width=True):
-                if load_all_from_db():
+                if load_all_from_db(force=True):
                     st.toast("Data disinkronkan dari Google Sheets!")
                 st.rerun()
         with b_out:
@@ -1223,6 +1582,10 @@ def render_unified_topbar():
                 st.session_state.authenticated = False
                 st.session_state.active_customer = None
                 st.session_state.active_partner_id = None
+                st.session_state.auth_method = ""
+                st.session_state.switch_target = None
+                st.session_state.cart = []
+                st.session_state.pending_payment = None
                 st.query_params.clear()
                 st.rerun()
 
@@ -1234,7 +1597,8 @@ def render_customer_nav():
     cust = st.session_state.active_customer
     cust_em = cust["email"] if cust else ""
     my_active_orders = [
-        o for o in st.session_state.orders if o["customer_email"] == cust_em and o["status"] != "Selesai"
+        o for o in st.session_state.orders
+        if o["customer_email"] == cust_em and o["status"] in ("Menunggu Pembayaran", "Baru", "Aktif")
     ]
     valid_favs = [fid for fid in st.session_state.favorites if fid in st.session_state.partners]
     nav_items = [
@@ -1268,7 +1632,7 @@ def render_catering_card(p: dict, prefix: str):
 
     with st.container(border=True):
         st.image(p.get("img") or DEFAULT_COVER_IMG, use_container_width=True)
-        badges_html = "".join(f'<span class="badge-pill">{b}</span>' for b in p.get("badges", []))
+        badges_html = "".join(f'<span class="badge-pill">{esc(b)}</span>' for b in p.get("badges", []))
         if not p.get("is_open", True):
             badges_html += '<span class="badge-red">Tutup Sementara</span>'
         if not in_range:
@@ -1440,7 +1804,7 @@ def cust_detail():
         f"⭐ **{p['rating']}** ({p['reviews_count']} review) · 📍 **{dist_km} km** dari kos kamu · {p['loc'] or 'Lokasi belum diisi'}"
     )
     if p.get("badges"):
-        st.markdown("".join(f'<span class="badge-pill">{b}</span>' for b in p["badges"]), unsafe_allow_html=True)
+        st.markdown("".join(f'<span class="badge-pill">{esc(b)}</span>' for b in p["badges"]), unsafe_allow_html=True)
     if p.get("desc"):
         st.write(p["desc"])
 
@@ -1457,8 +1821,8 @@ def cust_detail():
                 with c2:
                     st.markdown(f"**{m['name']}**")
                     st.caption(m["desc"])
-                    tags_h = "".join(f'<span class="badge-pill">{t}</span>' for t in m.get("tags", []))
-                    all_h = "".join(f'<span class="badge-warn">⚠️ {a}</span>' for a in m.get("allergens", []))
+                    tags_h = "".join(f'<span class="badge-pill">{esc(t)}</span>' for t in m.get("tags", []))
+                    all_h = "".join(f'<span class="badge-warn">⚠️ {esc(a)}</span>' for a in m.get("allergens", []))
                     if tags_h or all_h:
                         st.markdown(tags_h + all_h, unsafe_allow_html=True)
                     st.markdown(f'<div class="price-tag">{format_rupiah(m["price"])} / hari</div>', unsafe_allow_html=True)
@@ -1569,7 +1933,9 @@ def cust_cart():
             render_map_pin(cust.get("lat", DEFAULT_COORDS[0]), cust.get("lon", DEFAULT_COORDS[1]), cust.get("address_label", "Titik Kos"))
 
     jc1, jc2 = st.columns(2)
-    start_dt = jc1.date_input("Tanggal Mulai", value=datetime.now().date() + timedelta(days=1))
+    start_dt = jc1.date_input(
+        "Tanggal Mulai", value=today_wib() + timedelta(days=1), min_value=today_wib()
+    )
     slot = jc2.selectbox("Jam Pengiriman", ["06:00 - 08:00 WIB", "11:00 - 13:00 WIB", "17:00 - 19:00 WIB"])
     notes = st.text_input("Catatan untuk Dapur & Kurir", placeholder="Contoh: Tanpa sambal, titip di rak sepatu depan kamar 4...")
 
@@ -1586,11 +1952,33 @@ def cust_cart():
         st.markdown(f"### Total Pembayaran: {format_rupiah(grand_total)}")
 
     if st.button("💳 Lanjut ke Pembayaran", type="primary", use_container_width=True):
+        load_all_from_db(force=True)
+        cust = st.session_state.active_customer
         if not cust or not cust.get("address_full"):
             st.warning("Lengkapi alamat kos kamu pada menu **Profil & Alamat Kos** terlebih dahulu sebelum checkout.")
             return
+        if (round(float(cust.get("lat", 0)), 4), round(float(cust.get("lon", 0)), 4)) == (
+            round(DEFAULT_COORDS[0], 4),
+            round(DEFAULT_COORDS[1], 4),
+        ):
+            st.warning(
+                "Titik koordinat kos belum diatur dengan akurat (masih titik bawaan), sehingga ongkir bisa salah. "
+                "Perbarui di **Profil & Alamat Kos** (aktifkan pencarian koordinat otomatis atau isi manual)."
+            )
+            return
+        problems = []
+        for item in st.session_state.cart:
+            p_live = get_partner(item["partner"]["id"])
+            if not p_live or not p_live.get("is_open", True):
+                problems.append(f"**{item['partner']['name']}** sedang tutup / tidak menerima pesanan.")
+            elif get_partner_distance_to_customer(p_live) > p_live.get("max_radius", 5):
+                problems.append(f"**{item['partner']['name']}** di luar radius pengantaran ({p_live.get('max_radius', 5)} km).")
+        if problems:
+            for pr in problems:
+                st.error(pr)
+            return
 
-        oid = f"DK-{datetime.now().strftime('%Y%m%d')}-{random.randint(1000, 9999)}"
+        oid = f"DK-{today_wib().strftime('%Y%m%d')}-{uuid.uuid4().hex[:8].upper()}"
         snap_items = [
             {"id": str(x["menu"]["id"]), "price": int(x["total"]), "quantity": 1, "name": x["menu"]["name"][:45]}
             for x in st.session_state.cart
@@ -1606,114 +1994,153 @@ def cust_cart():
             enabled_payments=PAYMENT_CHANNELS[sel_ch]["enabled_payments"],
             items=snap_items,
         )
+        if gw.get("status") != "ready" or not gw.get("redirect_url"):
+            st.error(gw.get("message") or "Gateway pembayaran belum siap.")
+            return
+
+        # Simpan pesanan LEBIH DULU (status Menunggu Pembayaran) agar tidak hilang jika halaman ditutup setelah bayar.
+        new_orders = []
+        for idx, item in enumerate(st.session_state.cart):
+            partner = item["partner"]
+            dist_km = get_partner_distance_to_customer(partner)
+            item_ongkir = compute_shipping_fee(dist_km) * item["duration"]["days"]
+            new_orders.append(
+                {
+                    "order_id": f"#{oid}-{idx + 1}",
+                    "partner_id": partner["id"],
+                    "catering_name": partner["name"],
+                    "menu_id": item["menu"]["id"],
+                    "menu_name": item["menu"]["name"],
+                    "customer_email": cust["email"],
+                    "customer_name": cust["name"],
+                    "customer_phone": cust.get("phone") or "-",
+                    "address": f"{cust['address_label']}, {cust['address_full']}",
+                    "dest_lat": cust.get("lat", DEFAULT_COORDS[0]),
+                    "dest_lon": cust.get("lon", DEFAULT_COORDS[1]),
+                    "distance_km": dist_km,
+                    "duration_days": item["duration"]["days"],
+                    "current_day": 0,
+                    "delivery_slot": slot,
+                    "start_date": start_dt.isoformat(),
+                    "notes": notes.strip() or "-",
+                    "total": item["total"] + item_ongkir,
+                    "payment_method": sel_ch,
+                    "payment_status": "Menunggu Pembayaran",
+                    "status": "Menunggu Pembayaran",
+                    "daily_status": "Menunggu Pembayaran",
+                    "img": item["menu"].get("img") or DEFAULT_COVER_IMG,
+                    "pay_url": gw["redirect_url"],
+                    "last_advance": "",
+                }
+            )
+        for o_new in reversed(new_orders):
+            st.session_state.orders.insert(0, o_new)
+        save_orders_to_db()
+        st.session_state.cart = []
         st.session_state.pending_payment = {
             "order_id": oid,
             "channel": sel_ch,
-            "grand_total": grand_total,
-            "start_date": start_dt.strftime("%d %b %Y"),
-            "delivery_slot": slot,
-            "notes": notes.strip() or "-",
-            "cart_snapshot": list(st.session_state.cart),
-            "gateway": gw,
+            "grand_total": sum(int(o_["total"]) for o_ in new_orders),
+            "pay_url": gw["redirect_url"],
         }
         st.session_state.cust_page = "payment"
         st.rerun()
 
 
-def finalize_customer_payment(pending: dict):
-    load_all_from_db()
-    cust = st.session_state.active_customer
-    for idx, item in enumerate(pending["cart_snapshot"]):
-        partner = item["partner"]
-        dist_km = get_partner_distance_to_customer(partner)
-        item_ongkir = compute_shipping_fee(dist_km) * item["duration"]["days"]
-        new_order = {
-            "order_id": f"#{pending['order_id']}-{idx + 1}",
-            "partner_id": partner["id"],
-            "catering_name": partner["name"],
-            "menu_id": item["menu"]["id"],
-            "menu_name": item["menu"]["name"],
-            "customer_email": cust["email"],
-            "customer_name": cust["name"],
-            "customer_phone": cust.get("phone") or "-",
-            "address": f"{cust['address_label']}, {cust['address_full']}",
-            "dest_lat": cust.get("lat", DEFAULT_COORDS[0]),
-            "dest_lon": cust.get("lon", DEFAULT_COORDS[1]),
-            "distance_km": dist_km,
-            "duration_days": item["duration"]["days"],
-            "current_day": 0,
-            "delivery_slot": pending["delivery_slot"],
-            "start_date": pending["start_date"],
-            "notes": pending["notes"],
-            "total": item["total"] + item_ongkir,
-            "payment_method": pending["channel"],
-            "payment_status": "Lunas (Terverifikasi)",
-            "status": "Baru",
-            "daily_status": "Menunggu Konfirmasi Mitra",
-            "img": item["menu"].get("img") or DEFAULT_COVER_IMG,
-        }
-        st.session_state.orders.insert(0, new_order)
+def verify_and_activate(oid: str) -> str:
+    """Cek Midtrans (status + nominal) lalu aktifkan pesanan. Return: paid | expired | notfound | amount_mismatch | <status>."""
+    load_all_from_db(force=True)
+    cust_em = (st.session_state.active_customer or {}).get("email", "")
+    grp = [o for o in st.session_state.orders if o["customer_email"] == cust_em and _midtrans_id(o["order_id"]) == oid]
+    if not grp:
+        return "notfound"
+    waiting = [o for o in grp if o["status"] == "Menunggu Pembayaran"]
+    if not waiting:
+        return "paid" if any(o["status"] in ("Baru", "Aktif", "Selesai") for o in grp) else "expired"
+    res = check_midtrans_payment(oid, sum(int(o["total"]) for o in waiting))
+    if res == "paid":
+        for o in waiting:
+            o["payment_status"] = "Lunas (Terverifikasi)"
+            o["status"] = "Baru"
+            o["daily_status"] = "Menunggu Konfirmasi Mitra"
+        save_orders_to_db()
+        return "paid"
+    if res in ("expire", "cancel", "deny"):
+        for o in waiting:
+            o["payment_status"] = "Dibatalkan"
+            o["status"] = "Dibatalkan"
+            o["daily_status"] = "Dibatalkan"
+        save_orders_to_db()
+        return "expired"
+    return res
 
-    save_orders_to_db()
-    st.session_state.cart = []
-    st.session_state.pending_payment = None
-    st.balloons()
-    st.toast("🎉 Pembayaran terverifikasi & pesanan tersimpan permanen ke Mitra Katering!")
-    st.session_state.cust_page = "orders"
-    st.rerun()
+
+def handle_payment_check(oid: str) -> bool:
+    """Menampilkan hasil pengecekan; True bila pembayaran sudah terverifikasi."""
+    res = verify_and_activate(oid)
+    if res == "paid":
+        st.balloons()
+        st.toast("🎉 Pembayaran terverifikasi! Pesanan diteruskan ke Mitra Katering.")
+        return True
+    if res == "expired":
+        st.warning("Transaksi kedaluwarsa atau dibatalkan. Silakan checkout ulang.")
+    elif res == "amount_mismatch":
+        st.error("Nominal pembayaran tidak sesuai tagihan. Hubungi admin DapurKos.")
+    elif res == "notfound":
+        st.error("Pesanan tidak ditemukan.")
+    else:
+        st.warning(f"Status transaksi saat ini: {res}. Selesaikan pembayaran terlebih dahulu.")
+    return False
 
 
 def cust_payment():
     pending = st.session_state.pending_payment
     if not pending:
-        st.session_state.cust_page = "cart"
+        st.session_state.cust_page = "orders"
         st.rerun()
         return
 
-    if st.button("← Kembali ke Keranjang"):
-        st.session_state.cust_page = "cart"
+    if st.button("← Lihat Pesanan Saya"):
+        st.session_state.cust_page = "orders"
         st.rerun()
 
-    gw = pending["gateway"]
     st.markdown("## 💳 Pembayaran Digital")
     with st.container(border=True):
         st.markdown(f"**ID Transaksi:** `{pending['order_id']}` · **Metode:** {pending['channel']}")
         st.markdown(f"### Total Tagihan: {format_rupiah(pending['grand_total'])}")
-
-        if gw.get("status") == "ready" and gw.get("redirect_url"):
-            st.link_button(
-                "🌐 Buka Halaman Pembayaran Midtrans",
-                url=gw["redirect_url"],
-                type="primary",
-                use_container_width=True,
-            )
-            if st.button("🔄 Verifikasi Status Pembayaran", type="primary", use_container_width=True):
-                tx_status = check_midtrans_status(pending["order_id"])
-                if tx_status in ("settlement", "capture"):
-                    finalize_customer_payment(pending)
-                else:
-                    st.warning(f"Status transaksi saat ini: {tx_status}. Selesaikan pembayaran terlebih dahulu.")
-        else:
-            st.error(gw.get("message") or "Gateway pembayaran belum siap.")
+        st.caption(
+            "Pesanan sudah tersimpan dengan status *Menunggu Pembayaran*. Jika halaman ini tertutup, "
+            "lanjutkan lewat menu **Pesanan → Menunggu Bayar**."
+        )
+        if pending.get("pay_url"):
+            st.link_button("🌐 Buka Halaman Pembayaran Midtrans", url=pending["pay_url"], type="primary", use_container_width=True)
+        if st.button("🔄 Verifikasi Status Pembayaran", type="primary", use_container_width=True):
+            if handle_payment_check(pending["order_id"]):
+                st.session_state.pending_payment = None
+                st.session_state.cust_page = "orders"
+                st.rerun()
 
 
 def cust_orders():
     cust = st.session_state.active_customer
     cust_em = cust["email"] if cust else ""
     my_orders = [o for o in st.session_state.orders if o["customer_email"] == cust_em]
-    aktif = [o for o in my_orders if o["status"] != "Selesai"]
-    riwayat = [o for o in my_orders if o["status"] == "Selesai"]
+    menunggu = [o for o in my_orders if o["status"] == "Menunggu Pembayaran"]
+    aktif = [o for o in my_orders if o["status"] in ("Baru", "Aktif")]
+    riwayat = [o for o in my_orders if o["status"] in ("Selesai", "Ditolak", "Dibatalkan")]
 
     st.markdown("## 📦 Pesanan Saya")
-    t1, t2 = st.tabs([f"🚚 Aktif ({len(aktif)})", f"📜 Riwayat ({len(riwayat)})"])
+    t1, t0, t2 = st.tabs(
+        [f"🚚 Aktif ({len(aktif)})", f"⏳ Menunggu Bayar ({len(menunggu)})", f"📜 Riwayat ({len(riwayat)})"]
+    )
     with t1:
         if not aktif:
             st.info("Belum ada pesanan aktif.")
         for o in aktif:
             with st.container(border=True):
                 st.markdown(
-                    f"**{o['order_id']}** · <span class='badge-pill'>{o['status']}</span> "
-                    f"<span class='badge-blue'>{o['daily_status']}</span> · 💳 {o['payment_method']}",
+                    f"**{o['order_id']}** · <span class='badge-pill'>{esc(o['status'])}</span> "
+                    f"<span class='badge-blue'>{esc(o['daily_status'])}</span> · 💳 {esc(o['payment_method'])}",
                     unsafe_allow_html=True,
                 )
                 prog = max(0.0, min(1.0, o["current_day"] / max(1, o["duration_days"])))
@@ -1723,21 +2150,62 @@ def cust_orders():
                 c2.markdown(f"**{o['menu_name']}** — {o['catering_name']}")
                 c2.caption(f"Mulai {o['start_date']} ({o['delivery_slot']}) · Jarak {o.get('distance_km', 1.0)} km · Total: {format_rupiah(o['total'])}")
 
+    with t0:
+        if not menunggu:
+            st.info("Tidak ada tagihan yang menunggu pembayaran.")
+        groups = {}
+        for o in menunggu:
+            groups.setdefault(_midtrans_id(o["order_id"]), []).append(o)
+        for gid, items in groups.items():
+            with st.container(border=True):
+                st.markdown(f"**Tagihan `{gid}`** · {format_rupiah(sum(int(x['total']) for x in items))}")
+                st.caption(" · ".join(f"{x['menu_name']} ({x['duration_days']} hari)" for x in items))
+                b1, b2, b3 = st.columns(3)
+                if items[0].get("pay_url"):
+                    b1.link_button("💳 Bayar", url=items[0]["pay_url"], use_container_width=True)
+                if b2.button("🔄 Cek Status", key=f"chk_{gid}", use_container_width=True):
+                    if handle_payment_check(gid):
+                        st.rerun()
+                if b3.button("🗑️ Batalkan", key=f"cxl_{gid}", use_container_width=True):
+                    if verify_and_activate(gid) == "paid":
+                        st.toast("Ternyata pembayaran sudah diterima — pesanan diaktifkan.")
+                    else:
+                        for x in st.session_state.orders:
+                            if x["customer_email"] == cust_em and _midtrans_id(x["order_id"]) == gid and x["status"] == "Menunggu Pembayaran":
+                                x["status"] = "Dibatalkan"
+                                x["payment_status"] = "Dibatalkan"
+                                x["daily_status"] = "Dibatalkan"
+                        save_orders_to_db()
+                    st.rerun()
+
     with t2:
         if not riwayat:
-            st.info("Belum ada riwayat pesanan selesai.")
+            st.info("Belum ada riwayat pesanan.")
         for idx, h in enumerate(riwayat):
             with st.container(border=True):
-                st.markdown(f"**{h['menu_name']}** ({h['catering_name']}) · {h['duration_days']} Hari")
-                st.caption(f"Total: {format_rupiah(h['total'])}")
-                if st.button("⭐ Beri Review", key=f"rev_btn_{h['order_id']}_{idx}"):
-                    st.session_state.review_target = {
-                        "partner_id": h["partner_id"],
-                        "menu": h["menu_name"],
-                        "catering": h["catering_name"],
-                    }
-                    st.session_state.cust_page = "review"
-                    st.rerun()
+                st.markdown(
+                    f"**{h['menu_name']}** ({h['catering_name']}) · {h['duration_days']} Hari · "
+                    f"<span class='badge-pill'>{esc(h['status'])}</span>",
+                    unsafe_allow_html=True,
+                )
+                st.caption(f"Total: {format_rupiah(h['total'])} · Pembayaran: {h['payment_status']}")
+                if h["status"] == "Selesai":
+                    already = any(
+                        r["partner_id"] == h["partner_id"] and r["customer"] == (cust or {}).get("name") and r["menu"] == h["menu_name"]
+                        for r in st.session_state.reviews
+                    )
+                    if already:
+                        st.caption("✅ Sudah diulas")
+                    elif st.button("⭐ Beri Review", key=f"rev_btn_{h['order_id']}_{idx}"):
+                        st.session_state.review_target = {
+                            "partner_id": h["partner_id"],
+                            "menu": h["menu_name"],
+                            "catering": h["catering_name"],
+                        }
+                        st.session_state.cust_page = "review"
+                        st.rerun()
+                elif h["status"] == "Ditolak":
+                    st.warning("Pesanan ditolak oleh mitra. Pengembalian dana diproses manual oleh admin DapurKos.")
 
 
 def cust_review():
@@ -1755,7 +2223,15 @@ def cust_review():
     txt = st.text_area("Ulasan", placeholder="Tuliskan pengalaman berlangganan kamu...")
     if st.button("Kirim Review", type="primary"):
         if txt.strip():
-            load_all_from_db()
+            load_all_from_db(force=True)
+            if any(
+                r["partner_id"] == t["partner_id"]
+                and r["customer"] == st.session_state.active_customer["name"]
+                and r["menu"] == t["menu"]
+                for r in st.session_state.reviews
+            ):
+                st.error("Kamu sudah mengulas paket ini.")
+                return
             new_rid = max([r["id"] for r in st.session_state.reviews], default=0) + 1
             st.session_state.reviews.insert(
                 0,
@@ -1860,7 +2336,7 @@ def render_partner_onboarding():
                     "owner": p_owner.strip() or "Mitra DapurKos",
                     "email": cust.get("email", f"mitra{new_id}@dapurkos.id"),
                     "phone": p_phone.strip(),
-                    "password_hash": "",
+                    "password_hash": cust.get("password_hash", ""),
                     "provider": "email",
                     "rating": 0.0,
                     "reviews_count": 0,
@@ -1930,6 +2406,8 @@ def mitra_dashboard():
     selesai = [o for o in p_orders if o["status"] == "Selesai"]
 
     net_month = int(sum(o["total"] for o in aktif + selesai) * 0.90)
+    aktif_all = aktif
+    aktif = [o for o in aktif if order_started(o)]  # porsi hari ini hanya untuk langganan yang sudah dimulai
 
     k1, k2, k3, k4 = st.columns(4)
     k1.markdown(
@@ -1939,7 +2417,7 @@ def mitra_dashboard():
     )
     k2.markdown(
         f'<div class="kpi-card"><div class="kpi-title">Langganan Aktif</div>'
-        f'<div class="kpi-value">{len(aktif)} Pelanggan</div><div class="kpi-sub">{len(baru)} pesanan baru</div></div>',
+        f'<div class="kpi-value">{len(aktif_all)} Pelanggan</div><div class="kpi-sub">{len(baru)} pesanan baru</div></div>',
         unsafe_allow_html=True,
     )
     k3.markdown(
@@ -1965,8 +2443,8 @@ def mitra_dashboard():
                 counts = {}
                 for o in s_ord:
                     counts[o["menu_name"]] = counts.get(o["menu_name"], 0) + 1
-                li = "".join(f"<li><b>{v}x</b> {k}</li>" for k, v in counts.items())
-                notes = [f"• <b>{o['customer_name']}</b>: <i>{o['notes']}</i>" for o in s_ord if o["notes"] != "-"]
+                li = "".join(f"<li><b>{v}x</b> {esc(k)}</li>" for k, v in counts.items())
+                notes = [f"• <b>{esc(o['customer_name'])}</b>: <i>{esc(o['notes'])}</i>" for o in s_ord if o["notes"] != "-"]
                 n_html = f"<div style='margin-top:6px;font-size:0.8rem;color:#E65100;'>⚠️ {'<br>'.join(notes)}</div>" if notes else ""
                 st.markdown(
                     f'<div class="prep-box"><b>🕒 Kloter {slot}</b> ({len(s_ord)} Porsi)<ul>{li}</ul>{n_html}</div>',
@@ -2025,17 +2503,30 @@ def mitra_orders():
                     net = int(o["total"] * 0.90)
                     st.markdown(f"### {format_rupiah(net)}")
                     if st.button("✅ Terima Pesanan", key=f"m_acc_{o['order_id']}", type="primary", use_container_width=True):
-                        o["status"] = "Aktif"
-                        o["current_day"] = 1
-                        o["daily_status"] = "Menunggu Masak"
-                        partner["balance_escrow"] += net
-                        save_orders_to_db()
-                        save_partners_to_db()
-                        st.toast("Pesanan diterima & tersimpan!")
+                        load_all_from_db(force=True)
+                        o2 = find_order(o["order_id"])
+                        p2 = get_partner(pid)
+                        if not o2 or not p2 or o2["status"] != "Baru":
+                            st.toast("Status pesanan sudah berubah. Data disegarkan.")
+                        else:
+                            o2["status"] = "Aktif"
+                            o2["current_day"] = 1
+                            o2["daily_status"] = "Menunggu Masak"
+                            p2["balance_escrow"] += int(o2["total"] * 0.90)
+                            save_orders_to_db()
+                            save_partners_to_db()
+                            st.toast("Pesanan diterima & tersimpan!")
                         st.rerun()
                     if st.button("❌ Tolak", key=f"m_rej_{o['order_id']}", use_container_width=True):
-                        st.session_state.orders = [x for x in st.session_state.orders if x["order_id"] != o["order_id"]]
-                        save_orders_to_db()
+                        load_all_from_db(force=True)
+                        o2 = find_order(o["order_id"])
+                        if o2 and o2["status"] == "Baru":
+                            # Tidak dihapus: pesanan sudah dibayar, jadi harus tercatat untuk proses refund.
+                            o2["status"] = "Ditolak"
+                            o2["payment_status"] = "Perlu Refund"
+                            o2["daily_status"] = "Ditolak Mitra"
+                            save_orders_to_db()
+                            st.toast("Pesanan ditolak. Admin akan memproses refund ke pembeli.")
                         st.rerun()
 
     with t2:
@@ -2064,21 +2555,35 @@ def mitra_orders():
                         save_orders_to_db()
                         st.rerun()
                     if b2.button("Hari +1", key=f"mnxt_{o['order_id']}", type="primary", use_container_width=True):
-                        if o["current_day"] + 1 >= o["duration_days"]:
-                            o["current_day"] = o["duration_days"]
-                            o["status"] = "Selesai"
-                            o["daily_status"] = "Selesai"
-                            net = int(o["total"] * 0.90)
-                            partner["balance_escrow"] = max(0, partner["balance_escrow"] - net)
-                            partner["balance_available"] += net
-                            save_orders_to_db()
-                            save_partners_to_db()
-                            st.toast("🎉 Langganan selesai! Dana cair ke saldo aktif.")
+                        load_all_from_db(force=True)
+                        o2 = find_order(o["order_id"])
+                        p2 = get_partner(pid)
+                        today_iso = today_wib().isoformat()
+                        if not o2 or not p2 or o2["status"] != "Aktif":
+                            st.warning("Data pesanan berubah. Tekan 🔄 Sync.")
+                        elif not order_started(o2):
+                            st.warning(f"Langganan baru dimulai {o2['start_date']}.")
+                        elif o2["daily_status"] != "Terkirim Hari Ini":
+                            st.warning("Ubah status harian ke **Terkirim Hari Ini** dan klik Simpan sebelum lanjut ke hari berikutnya.")
+                        elif o2.get("last_advance") == today_iso:
+                            st.warning("Pengiriman hari ini sudah dicatat. Lanjut ke hari berikutnya besok.")
                         else:
-                            o["current_day"] += 1
-                            o["daily_status"] = "Menunggu Masak"
-                            save_orders_to_db()
-                        st.rerun()
+                            o2["last_advance"] = today_iso
+                            if o2["current_day"] >= o2["duration_days"]:
+                                o2["current_day"] = o2["duration_days"]
+                                o2["status"] = "Selesai"
+                                o2["daily_status"] = "Selesai"
+                                net = int(o2["total"] * 0.90)
+                                p2["balance_escrow"] = max(0, p2["balance_escrow"] - net)
+                                p2["balance_available"] += net
+                                save_orders_to_db()
+                                save_partners_to_db()
+                                st.toast("🎉 Langganan selesai! Dana cair ke saldo aktif.")
+                            else:
+                                o2["current_day"] += 1
+                                o2["daily_status"] = "Menunggu Masak"
+                                save_orders_to_db()
+                            st.rerun()
 
     with t3:
         if not selesai:
@@ -2112,7 +2617,7 @@ def mitra_menus():
             fat = nc4.number_input("Lemak (g)", 1, 150, 12, 1)
             if st.form_submit_button("Simpan Paket Menu", type="primary"):
                 if m_name.strip() and m_desc.strip():
-                    load_all_from_db()
+                    load_all_from_db(force=True)
                     partner = get_partner(st.session_state.active_partner_id)
                     existing_ids = [
                         m["id"] for p in st.session_state.partners.values() for m in p.get("menus", [])
@@ -2162,7 +2667,7 @@ def mitra_menus():
                 st.rerun()
             if c3.button("Hapus", key=f"mdel_{m['id']}", use_container_width=True):
                 partner["menus"].pop(idx)
-                save_menus_to_db()
+                delete_sheet_row("menus", m["id"])
                 st.rerun()
 
 
@@ -2229,7 +2734,12 @@ def mitra_finance():
             if st.button("💸 Cairkan Dana", type="primary", use_container_width=True):
                 if not dest_acc.strip():
                     st.error("Masukkan nomor rekening atau akun e-wallet tujuan.")
-                elif partner["balance_available"] >= wd_amt:
+                else:
+                    load_all_from_db(force=True)  # cek saldo TERBARU (cegah tarik ganda dari dua tab)
+                    partner = get_partner(st.session_state.active_partner_id)
+                    if not partner or partner["balance_available"] < wd_amt:
+                        st.error("Saldo tidak mencukupi (data sudah berubah). Muat ulang halaman.")
+                        return
                     partner["balance_available"] -= int(wd_amt)
                     st.session_state.payouts.insert(
                         0,
@@ -2280,6 +2790,8 @@ def mitra_settings():
         ds = st.text_area("Deskripsi Katering", value=partner["desc"])
 
         if st.form_submit_button("Simpan Pengaturan & Lokasi Dapur", type="primary"):
+            load_all_from_db(force=True)
+            partner = get_partner(st.session_state.active_partner_id) or partner
             new_lat, new_lon = lat_in, lon_in
             if find_pin and lc.strip():
                 found_coords = geocode_address_free(lc.strip())
@@ -2314,6 +2826,7 @@ if not st.session_state.authenticated:
     render_unified_auth()
 else:
     render_unified_topbar()
+    render_switch_prompt()
     if st.session_state.role == "pembeli":
         render_customer_nav()
         {
