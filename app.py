@@ -63,25 +63,29 @@ def is_gsheet_configured() -> bool:
         return False
 
 
-@st.cache_resource
 def get_gsheet_spreadsheet():
+    """Membuka spreadsheet Google Sheets menggunakan kredensial Service Account."""
     if not is_gsheet_configured():
-        st.error("Detail Error: `GSHEET_URL` atau `[gcp_service_account]` tidak terbaca di Secrets.")
+        st.session_state.gsheet_error = (
+            "`GSHEET_URL` atau `[gcp_service_account]` belum diatur di Secrets Streamlit Cloud."
+        )
         return None
     try:
         sa_info = dict(st.secrets["gcp_service_account"])
+        if "private_key" in sa_info and isinstance(sa_info["private_key"], str):
+            sa_info["private_key"] = sa_info["private_key"].replace("\\n", "\n").strip()
         creds = Credentials.from_service_account_info(sa_info, scopes=GSHEET_SCOPES)
         client = gspread.authorize(creds)
-        return client.open_by_url(st.secrets["GSHEET_URL"].strip())
+        ss = client.open_by_url(st.secrets["GSHEET_URL"].strip())
+        st.session_state.gsheet_error = ""
+        return ss
     except Exception as e:
-        st.error(f"Detail Error Google Sheets: {type(e).__name__} — {e}")
+        st.session_state.gsheet_error = f"Koneksi kredensial Google Sheets gagal ({type(e).__name__}): {e}"
         return None
 
 
-def get_or_create_worksheet(sheet_name: str):
-    ss = get_gsheet_spreadsheet()
-    if ss is None:
-        return None
+def get_or_create_worksheet(ss, sheet_name: str):
+    """Mengambil worksheet berdasarkan nama atau membuatnya otomatis jika belum ada."""
     headers = SHEET_SCHEMAS[sheet_name]
     try:
         ws = ss.worksheet(sheet_name)
@@ -134,26 +138,33 @@ def _parse_int(val, default=0) -> int:
 
 
 def write_sheet_rows(sheet_name: str, dict_rows: list):
-    ws = get_or_create_worksheet(sheet_name)
-    if ws is None:
+    """Menyimpan daftar dictionary ke worksheet Google Sheets secara aman."""
+    ss = get_gsheet_spreadsheet()
+    if ss is None:
         return
-    headers = SHEET_SCHEMAS[sheet_name]
-    matrix = [headers]
-    for item in dict_rows:
-        row = []
-        for col in headers:
-            v = item.get(col, "")
-            if isinstance(v, list):
-                row.append(json.dumps(v, ensure_ascii=False))
-            elif isinstance(v, bool):
-                row.append("TRUE" if v else "FALSE")
-            elif v is None:
-                row.append("")
-            else:
-                row.append(v)
-        matrix.append(row)
-    ws.clear()
-    ws.update(matrix, "A1", value_input_option="RAW")
+    try:
+        ws = get_or_create_worksheet(ss, sheet_name)
+        headers = SHEET_SCHEMAS[sheet_name]
+        matrix = [headers]
+        for item in dict_rows:
+            row = []
+            for col in headers:
+                v = item.get(col, "")
+                if isinstance(v, list):
+                    row.append(json.dumps(v, ensure_ascii=False))
+                elif isinstance(v, bool):
+                    row.append("TRUE" if v else "FALSE")
+                elif v is None:
+                    row.append("")
+                else:
+                    row.append(v)
+            matrix.append(row)
+        ws.clear()
+        ws.update(matrix, "A1", value_input_option="RAW")
+        st.session_state.gsheet_error = ""
+    except Exception as e:
+        st.session_state.gsheet_error = f"Gagal menyimpan ke tab '{sheet_name}' ({type(e).__name__}): {e}"
+        st.error(st.session_state.gsheet_error)
 
 
 def save_customers_to_db():
@@ -186,15 +197,16 @@ def save_payouts_to_db():
     write_sheet_rows("payouts", st.session_state.payouts)
 
 
-def load_all_from_db():
-    """Memuat seluruh data terbaru dari Google Sheets ke dalam session_state."""
-    if get_gsheet_spreadsheet() is None:
+def load_all_from_db() -> bool:
+    """Memuat seluruh data terbaru dari Google Sheets ke dalam session_state dengan proteksi error."""
+    ss = get_gsheet_spreadsheet()
+    if ss is None:
         return False
 
-    # 1. Customers
-    ws_c = get_or_create_worksheet("customers")
-    customers = {}
-    if ws_c:
+    try:
+        # 1. Customers
+        ws_c = get_or_create_worksheet(ss, "customers")
+        customers = {}
         for r in ws_c.get_all_records():
             em = str(r.get("email", "")).strip().lower()
             if em:
@@ -212,10 +224,9 @@ def load_all_from_db():
                     "diet_pref": _parse_json_list(r.get("diet_pref")),
                 }
 
-    # 2. Partners
-    ws_p = get_or_create_worksheet("partners")
-    partners = {}
-    if ws_p:
+        # 2. Partners
+        ws_p = get_or_create_worksheet(ss, "partners")
+        partners = {}
         for r in ws_p.get_all_records():
             pid = _parse_int(r.get("id"), 0)
             if pid > 0:
@@ -245,9 +256,8 @@ def load_all_from_db():
                     "menus": [],
                 }
 
-    # 3. Menus (ditempelkan ke masing-masing partner)
-    ws_m = get_or_create_worksheet("menus")
-    if ws_m:
+        # 3. Menus
+        ws_m = get_or_create_worksheet(ss, "menus")
         for r in ws_m.get_all_records():
             mid = _parse_int(r.get("id"), 0)
             pid = _parse_int(r.get("partner_id"), 0)
@@ -270,10 +280,9 @@ def load_all_from_db():
                     }
                 )
 
-    # 4. Orders
-    ws_o = get_or_create_worksheet("orders")
-    orders = []
-    if ws_o:
+        # 4. Orders
+        ws_o = get_or_create_worksheet(ss, "orders")
+        orders = []
         for r in ws_o.get_all_records():
             oid = str(r.get("order_id", "")).strip()
             if oid:
@@ -305,10 +314,9 @@ def load_all_from_db():
                     }
                 )
 
-    # 5. Reviews
-    ws_r = get_or_create_worksheet("reviews")
-    reviews = []
-    if ws_r:
+        # 5. Reviews
+        ws_r = get_or_create_worksheet(ss, "reviews")
+        reviews = []
         for r in ws_r.get_all_records():
             rid = _parse_int(r.get("id"), 0)
             if rid > 0:
@@ -325,10 +333,9 @@ def load_all_from_db():
                     }
                 )
 
-    # 6. Payouts
-    ws_w = get_or_create_worksheet("payouts")
-    payouts = []
-    if ws_w:
+        # 6. Payouts
+        ws_w = get_or_create_worksheet(ss, "payouts")
+        payouts = []
         for r in ws_w.get_all_records():
             ref = str(r.get("ref", "")).strip()
             if ref:
@@ -343,18 +350,34 @@ def load_all_from_db():
                     }
                 )
 
-    st.session_state.customers = customers
-    st.session_state.partners = partners
-    st.session_state.orders = orders
-    st.session_state.reviews = reviews
-    st.session_state.payouts = payouts
+        st.session_state.customers = customers
+        st.session_state.partners = partners
+        st.session_state.orders = orders
+        st.session_state.reviews = reviews
+        st.session_state.payouts = payouts
+        st.session_state.gsheet_error = ""
 
-    if st.session_state.active_customer:
-        cur_em = st.session_state.active_customer.get("email", "")
-        if cur_em in customers:
-            st.session_state.active_customer = dict(customers[cur_em])
+        if st.session_state.active_customer:
+            cur_em = st.session_state.active_customer.get("email", "")
+            if cur_em in customers:
+                st.session_state.active_customer = dict(customers[cur_em])
 
-    return True
+        return True
+
+    except Exception as e:
+        err_detail = str(e)
+        if "403" in err_detail or "PERMISSION_DENIED" in err_detail or "disabled" in err_detail.lower():
+            st.session_state.gsheet_error = (
+                "Akses Google Sheets ditolak (403). Pastikan Google Sheets API & Google Drive API sudah di-Enable "
+                "di Google Cloud Console, dan file Spreadsheet sudah di-Share sebagai Editor ke `client_email` Service Account."
+            )
+        elif "404" in err_detail or "NOT_FOUND" in err_detail:
+            st.session_state.gsheet_error = (
+                "Spreadsheet tidak ditemukan (404). Periksa kembali URL `GSHEET_URL` di Secrets Streamlit Cloud."
+            )
+        else:
+            st.session_state.gsheet_error = f"Gagal membaca Google Sheets ({type(e).__name__}): {e}"
+        return False
 
 
 # ==========================================
@@ -661,6 +684,7 @@ PAYMENT_CHANNELS = {
 def init_state():
     defaults = {
         "db_loaded": False,
+        "gsheet_error": "",
         "authenticated": False,
         "role": "pembeli",
         "customers": {},
@@ -777,11 +801,11 @@ if "code" in st.query_params and not st.session_state.authenticated:
     auth_code = st.query_params.get("code")
     oauth_state = st.query_params.get("state", "dapurkos_pembeli")
     target_role = "mitra" if "mitra" in oauth_state else "pembeli"
+    st.query_params.clear()
     try:
         profile = exchange_google_code(auth_code)
         g_email = profile.get("email", "")
         g_name = profile.get("name", "Pengguna Google")
-        st.query_params.clear()
         if g_email:
             if target_role == "mitra":
                 login_as_partner(g_email, g_name, provider="google")
@@ -789,7 +813,6 @@ if "code" in st.query_params and not st.session_state.authenticated:
                 login_as_customer(g_email, g_name, provider="google")
             st.rerun()
     except Exception as exc:
-        st.query_params.clear()
         st.session_state.oauth_error = f"Login Google gagal: {exc}"
 
 
@@ -975,11 +998,8 @@ def render_unified_auth():
         unsafe_allow_html=True,
     )
 
-    if not is_gsheet_configured() or get_gsheet_spreadsheet() is None:
-        st.warning(
-            "⚠️ Database Google Sheets belum terhubung (`GSHEET_URL` / `gcp_service_account` belum diatur di Secrets). "
-            "Data sementara hanya tersimpan selama sesi aktif."
-        )
+    if st.session_state.gsheet_error:
+        st.warning(f"⚠️ **Status Database Google Sheets:** {st.session_state.gsheet_error}")
 
     if st.session_state.oauth_error:
         st.error(st.session_state.oauth_error)
@@ -1135,6 +1155,9 @@ def render_unified_auth():
 # TOP BAR TERPADU (SWITCH MODE, SINKRONISASI & LOGOUT)
 # ==========================================
 def render_unified_topbar():
+    if st.session_state.gsheet_error:
+        st.warning(f"⚠️ **Status Database Google Sheets:** {st.session_state.gsheet_error}")
+
     is_mitra = st.session_state.role == "mitra"
     if is_mitra:
         partner = get_partner(st.session_state.active_partner_id)
@@ -1192,8 +1215,8 @@ def render_unified_topbar():
         b_sync, b_out = st.columns(2)
         with b_sync:
             if st.button("🔄 Sync", key="sync_db_btn", use_container_width=True):
-                load_all_from_db()
-                st.toast("Data disinkronkan dari Google Sheets!")
+                if load_all_from_db():
+                    st.toast("Data disinkronkan dari Google Sheets!")
                 st.rerun()
         with b_out:
             if st.button("🚪 Keluar", key="logout_btn", use_container_width=True):
