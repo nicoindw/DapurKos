@@ -1,9 +1,12 @@
 import base64
 import hashlib
+import json
 import math
 import random
 import urllib.parse
 from datetime import datetime, timedelta
+import gspread
+from google.oauth2.service_account import Credentials
 import pandas as pd
 import requests
 import streamlit as st
@@ -19,13 +22,346 @@ st.set_page_config(
 )
 
 # ==========================================
+# KONEKSI & PENYIMPANAN PERMANEN GOOGLE SHEETS
+# ==========================================
+GSHEET_SCOPES = [
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive",
+]
+
+SHEET_SCHEMAS = {
+    "customers": [
+        "email", "name", "phone", "password_hash", "provider",
+        "address_label", "address_full", "lat", "lon", "payment_default", "diet_pref",
+    ],
+    "partners": [
+        "id", "name", "owner", "email", "phone", "password_hash", "provider",
+        "rating", "reviews_count", "halal", "img", "loc", "lat", "lon",
+        "max_radius", "is_open", "desc", "badges", "balance_available",
+        "balance_escrow", "bank_name", "bank_account",
+    ],
+    "menus": [
+        "id", "partner_id", "name", "desc", "price", "img",
+        "tags", "allergens", "cal", "protein", "carb", "fat", "available",
+    ],
+    "orders": [
+        "order_id", "partner_id", "catering_name", "menu_id", "menu_name",
+        "customer_email", "customer_name", "customer_phone", "address",
+        "dest_lat", "dest_lon", "distance_km", "duration_days", "current_day",
+        "delivery_slot", "start_date", "notes", "total", "payment_method",
+        "payment_status", "status", "daily_status", "img",
+    ],
+    "reviews": ["id", "partner_id", "customer", "menu", "rating", "date", "text", "reply"],
+    "payouts": ["partner_id", "date", "ref", "dest", "amount", "status"],
+}
+
+
+def is_gsheet_configured() -> bool:
+    try:
+        return bool(st.secrets.get("GSHEET_URL", "").strip()) and "gcp_service_account" in st.secrets
+    except Exception:
+        return False
+
+
+@st.cache_resource
+def get_gsheet_spreadsheet():
+    if not is_gsheet_configured():
+        return None
+    try:
+        sa_info = dict(st.secrets["gcp_service_account"])
+        creds = Credentials.from_service_account_info(sa_info, scopes=GSHEET_SCOPES)
+        client = gspread.authorize(creds)
+        return client.open_by_url(st.secrets["GSHEET_URL"].strip())
+    except Exception:
+        return None
+
+
+def get_or_create_worksheet(sheet_name: str):
+    ss = get_gsheet_spreadsheet()
+    if ss is None:
+        return None
+    headers = SHEET_SCHEMAS[sheet_name]
+    try:
+        ws = ss.worksheet(sheet_name)
+    except gspread.WorksheetNotFound:
+        ws = ss.add_worksheet(title=sheet_name, rows=1000, cols=len(headers))
+        ws.update([headers], "A1", value_input_option="RAW")
+        return ws
+
+    existing_first_row = ws.row_values(1)
+    if not existing_first_row:
+        ws.update([headers], "A1", value_input_option="RAW")
+    return ws
+
+
+def _parse_json_list(val) -> list:
+    if isinstance(val, list):
+        return val
+    if not val or not str(val).strip():
+        return []
+    try:
+        parsed = json.loads(str(val))
+        return parsed if isinstance(parsed, list) else []
+    except Exception:
+        return []
+
+
+def _parse_bool(val, default=True) -> bool:
+    if isinstance(val, bool):
+        return val
+    s = str(val).strip().lower()
+    if s in ("true", "1", "yes", "ya"):
+        return True
+    if s in ("false", "0", "no", "tidak"):
+        return False
+    return default
+
+
+def _parse_float(val, default=0.0) -> float:
+    try:
+        return float(val)
+    except Exception:
+        return default
+
+
+def _parse_int(val, default=0) -> int:
+    try:
+        return int(float(val))
+    except Exception:
+        return default
+
+
+def write_sheet_rows(sheet_name: str, dict_rows: list):
+    ws = get_or_create_worksheet(sheet_name)
+    if ws is None:
+        return
+    headers = SHEET_SCHEMAS[sheet_name]
+    matrix = [headers]
+    for item in dict_rows:
+        row = []
+        for col in headers:
+            v = item.get(col, "")
+            if isinstance(v, list):
+                row.append(json.dumps(v, ensure_ascii=False))
+            elif isinstance(v, bool):
+                row.append("TRUE" if v else "FALSE")
+            elif v is None:
+                row.append("")
+            else:
+                row.append(v)
+        matrix.append(row)
+    ws.clear()
+    ws.update(matrix, "A1", value_input_option="RAW")
+
+
+def save_customers_to_db():
+    write_sheet_rows("customers", list(st.session_state.customers.values()))
+
+
+def save_partners_to_db():
+    write_sheet_rows("partners", list(st.session_state.partners.values()))
+
+
+def save_menus_to_db():
+    all_menus = []
+    for p in st.session_state.partners.values():
+        for m in p.get("menus", []):
+            m_copy = dict(m)
+            m_copy["partner_id"] = p["id"]
+            all_menus.append(m_copy)
+    write_sheet_rows("menus", all_menus)
+
+
+def save_orders_to_db():
+    write_sheet_rows("orders", st.session_state.orders)
+
+
+def save_reviews_to_db():
+    write_sheet_rows("reviews", st.session_state.reviews)
+
+
+def save_payouts_to_db():
+    write_sheet_rows("payouts", st.session_state.payouts)
+
+
+def load_all_from_db():
+    """Memuat seluruh data terbaru dari Google Sheets ke dalam session_state."""
+    if get_gsheet_spreadsheet() is None:
+        return False
+
+    # 1. Customers
+    ws_c = get_or_create_worksheet("customers")
+    customers = {}
+    if ws_c:
+        for r in ws_c.get_all_records():
+            em = str(r.get("email", "")).strip().lower()
+            if em:
+                customers[em] = {
+                    "email": em,
+                    "name": str(r.get("name", "")),
+                    "phone": str(r.get("phone", "")),
+                    "password_hash": str(r.get("password_hash", "")),
+                    "provider": str(r.get("provider", "email")),
+                    "address_label": str(r.get("address_label", "Kos Saya")),
+                    "address_full": str(r.get("address_full", "")),
+                    "lat": _parse_float(r.get("lat"), DEFAULT_COORDS[0]),
+                    "lon": _parse_float(r.get("lon"), DEFAULT_COORDS[1]),
+                    "payment_default": str(r.get("payment_default", "GoPay")),
+                    "diet_pref": _parse_json_list(r.get("diet_pref")),
+                }
+
+    # 2. Partners
+    ws_p = get_or_create_worksheet("partners")
+    partners = {}
+    if ws_p:
+        for r in ws_p.get_all_records():
+            pid = _parse_int(r.get("id"), 0)
+            if pid > 0:
+                partners[pid] = {
+                    "id": pid,
+                    "name": str(r.get("name", "")),
+                    "owner": str(r.get("owner", "")),
+                    "email": str(r.get("email", "")).strip().lower(),
+                    "phone": str(r.get("phone", "")),
+                    "password_hash": str(r.get("password_hash", "")),
+                    "provider": str(r.get("provider", "email")),
+                    "rating": _parse_float(r.get("rating"), 0.0),
+                    "reviews_count": _parse_int(r.get("reviews_count"), 0),
+                    "halal": _parse_bool(r.get("halal"), True),
+                    "img": str(r.get("img", "")) or DEFAULT_COVER_IMG,
+                    "loc": str(r.get("loc", "")),
+                    "lat": _parse_float(r.get("lat"), DEFAULT_COORDS[0]),
+                    "lon": _parse_float(r.get("lon"), DEFAULT_COORDS[1]),
+                    "max_radius": _parse_int(r.get("max_radius"), 5),
+                    "is_open": _parse_bool(r.get("is_open"), True),
+                    "desc": str(r.get("desc", "")),
+                    "badges": _parse_json_list(r.get("badges")),
+                    "balance_available": _parse_int(r.get("balance_available"), 0),
+                    "balance_escrow": _parse_int(r.get("balance_escrow"), 0),
+                    "bank_name": str(r.get("bank_name", "BCA")),
+                    "bank_account": str(r.get("bank_account", "")),
+                    "menus": [],
+                }
+
+    # 3. Menus (ditempelkan ke masing-masing partner)
+    ws_m = get_or_create_worksheet("menus")
+    if ws_m:
+        for r in ws_m.get_all_records():
+            mid = _parse_int(r.get("id"), 0)
+            pid = _parse_int(r.get("partner_id"), 0)
+            if mid > 0 and pid in partners:
+                partners[pid]["menus"].append(
+                    {
+                        "id": mid,
+                        "partner_id": pid,
+                        "name": str(r.get("name", "")),
+                        "desc": str(r.get("desc", "")),
+                        "price": _parse_int(r.get("price"), 25000),
+                        "img": str(r.get("img", "")) or DEFAULT_COVER_IMG,
+                        "tags": _parse_json_list(r.get("tags")),
+                        "allergens": _parse_json_list(r.get("allergens")),
+                        "cal": _parse_int(r.get("cal"), 400),
+                        "protein": _parse_int(r.get("protein"), 25),
+                        "carb": _parse_int(r.get("carb"), 40),
+                        "fat": _parse_int(r.get("fat"), 12),
+                        "available": _parse_bool(r.get("available"), True),
+                    }
+                )
+
+    # 4. Orders
+    ws_o = get_or_create_worksheet("orders")
+    orders = []
+    if ws_o:
+        for r in ws_o.get_all_records():
+            oid = str(r.get("order_id", "")).strip()
+            if oid:
+                orders.append(
+                    {
+                        "order_id": oid,
+                        "partner_id": _parse_int(r.get("partner_id"), 0),
+                        "catering_name": str(r.get("catering_name", "")),
+                        "menu_id": _parse_int(r.get("menu_id"), 0),
+                        "menu_name": str(r.get("menu_name", "")),
+                        "customer_email": str(r.get("customer_email", "")).strip().lower(),
+                        "customer_name": str(r.get("customer_name", "")),
+                        "customer_phone": str(r.get("customer_phone", "")),
+                        "address": str(r.get("address", "")),
+                        "dest_lat": _parse_float(r.get("dest_lat"), DEFAULT_COORDS[0]),
+                        "dest_lon": _parse_float(r.get("dest_lon"), DEFAULT_COORDS[1]),
+                        "distance_km": _parse_float(r.get("distance_km"), 1.0),
+                        "duration_days": _parse_int(r.get("duration_days"), 1),
+                        "current_day": _parse_int(r.get("current_day"), 0),
+                        "delivery_slot": str(r.get("delivery_slot", "")),
+                        "start_date": str(r.get("start_date", "")),
+                        "notes": str(r.get("notes", "-")),
+                        "total": _parse_int(r.get("total"), 0),
+                        "payment_method": str(r.get("payment_method", "")),
+                        "payment_status": str(r.get("payment_status", "")),
+                        "status": str(r.get("status", "Baru")),
+                        "daily_status": str(r.get("daily_status", "Menunggu Konfirmasi Mitra")),
+                        "img": str(r.get("img", "")) or DEFAULT_COVER_IMG,
+                    }
+                )
+
+    # 5. Reviews
+    ws_r = get_or_create_worksheet("reviews")
+    reviews = []
+    if ws_r:
+        for r in ws_r.get_all_records():
+            rid = _parse_int(r.get("id"), 0)
+            if rid > 0:
+                reviews.append(
+                    {
+                        "id": rid,
+                        "partner_id": _parse_int(r.get("partner_id"), 0),
+                        "customer": str(r.get("customer", "")),
+                        "menu": str(r.get("menu", "")),
+                        "rating": _parse_int(r.get("rating"), 5),
+                        "date": str(r.get("date", "")),
+                        "text": str(r.get("text", "")),
+                        "reply": str(r.get("reply", "")),
+                    }
+                )
+
+    # 6. Payouts
+    ws_w = get_or_create_worksheet("payouts")
+    payouts = []
+    if ws_w:
+        for r in ws_w.get_all_records():
+            ref = str(r.get("ref", "")).strip()
+            if ref:
+                payouts.append(
+                    {
+                        "partner_id": _parse_int(r.get("partner_id"), 0),
+                        "date": str(r.get("date", "")),
+                        "ref": ref,
+                        "dest": str(r.get("dest", "")),
+                        "amount": _parse_int(r.get("amount"), 0),
+                        "status": str(r.get("status", "Berhasil")),
+                    }
+                )
+
+    st.session_state.customers = customers
+    st.session_state.partners = partners
+    st.session_state.orders = orders
+    st.session_state.reviews = reviews
+    st.session_state.payouts = payouts
+
+    if st.session_state.active_customer:
+        cur_em = st.session_state.active_customer.get("email", "")
+        if cur_em in customers:
+            st.session_state.active_customer = dict(customers[cur_em])
+
+    return True
+
+
+# ==========================================
 # GEOLOCATION, PETA & GOOGLE MAPS NAVIGASI (100% GRATIS)
 # ==========================================
-DEFAULT_COORDS = (-7.0507, 110.3924)  # Titik tengah default (Semarang / Kampus)
+DEFAULT_COORDS = (-7.0507, 110.3924)
 
 
 def geocode_address_free(address: str):
-    """Mengubah teks alamat menjadi koordinat (lat, lon) via OpenStreetMap Nominatim (Gratis)."""
     if not address or not address.strip():
         return None
     try:
@@ -44,7 +380,6 @@ def geocode_address_free(address: str):
 
 
 def calculate_distance_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """Menghitung jarak tempuh antar dua titik (Haversine * faktor jalan raya 1.25)."""
     r = 6371.0
     phi1, phi2 = math.radians(lat1), math.radians(lat2)
     dphi = math.radians(lat2 - lat1)
@@ -56,7 +391,6 @@ def calculate_distance_km(lat1: float, lon1: float, lat2: float, lon2: float) ->
 
 
 def compute_shipping_fee(distance_km: float) -> int:
-    """Ongkos kirim dinamis per hari berdasarkan jarak dapur ke kos pembeli."""
     if distance_km <= 2.0:
         return 3000
     extra_km = math.ceil(distance_km - 2.0)
@@ -95,7 +429,6 @@ def hash_password(raw_password: str) -> str:
 
 
 def get_google_oauth_config() -> dict:
-    """Membaca kredensial Google OAuth 2.0 dari st.secrets."""
     try:
         client_id = st.secrets.get("GOOGLE_CLIENT_ID", "")
         client_secret = st.secrets.get("GOOGLE_CLIENT_SECRET", "")
@@ -140,7 +473,6 @@ def build_google_auth_url(role: str) -> str:
 
 
 def exchange_google_code(code: str) -> dict:
-    """Menukar authorization code dari Google menjadi profil pengguna (email & nama)."""
     cfg = get_google_oauth_config()
     token_resp = requests.post(
         "https://oauth2.googleapis.com/token",
@@ -322,10 +654,11 @@ PAYMENT_CHANNELS = {
 
 
 # ==========================================
-# SESSION STATE (BERSIH TANPA DATA DUMMY)
+# SESSION STATE & INITIAL LOAD DARI GOOGLE SHEETS
 # ==========================================
 def init_state():
     defaults = {
+        "db_loaded": False,
         "authenticated": False,
         "role": "pembeli",
         "customers": {},
@@ -362,8 +695,13 @@ def init_state():
 
 init_state()
 
+if not st.session_state.db_loaded:
+    load_all_from_db()
+    st.session_state.db_loaded = True
+
 
 def login_as_customer(email: str, name: str, provider: str = "email"):
+    load_all_from_db()
     em = email.strip().lower()
     if em not in st.session_state.customers:
         st.session_state.customers[em] = {
@@ -372,15 +710,17 @@ def login_as_customer(email: str, name: str, provider: str = "email"):
             "phone": "",
             "password_hash": "",
             "provider": provider,
-            "address_label": "Kost Saya",
+            "address_label": "Kos Saya",
             "address_full": "",
             "lat": DEFAULT_COORDS[0],
             "lon": DEFAULT_COORDS[1],
             "payment_default": "GoPay",
             "diet_pref": [],
         }
+        save_customers_to_db()
     else:
         st.session_state.customers[em]["provider"] = provider
+        save_customers_to_db()
     st.session_state.active_customer = dict(st.session_state.customers[em])
     st.session_state.role = "pembeli"
     st.session_state.authenticated = True
@@ -388,11 +728,13 @@ def login_as_customer(email: str, name: str, provider: str = "email"):
 
 
 def login_as_partner(email: str, name: str, provider: str = "email"):
+    load_all_from_db()
     em = email.strip().lower()
     existing = next((p for p in st.session_state.partners.values() if p["email"].lower() == em), None)
     if existing:
         existing["provider"] = provider
         st.session_state.active_partner_id = existing["id"]
+        save_partners_to_db()
     else:
         new_id = max(st.session_state.partners.keys(), default=0) + 1
         alias = name.split()[0] if name else "Mitra"
@@ -422,6 +764,7 @@ def login_as_partner(email: str, name: str, provider: str = "email"):
             "menus": [],
         }
         st.session_state.active_partner_id = new_id
+        save_partners_to_db()
     st.session_state.role = "mitra"
     st.session_state.authenticated = True
     st.session_state.mitra_page = "dashboard"
@@ -603,10 +946,10 @@ def recalculate_partner_rating(partner_id: int):
     p_revs = [r["rating"] for r in st.session_state.reviews if r["partner_id"] == partner_id]
     p["reviews_count"] = len(p_revs)
     p["rating"] = round(sum(p_revs) / len(p_revs), 1) if p_revs else 0.0
+    save_partners_to_db()
 
 
 def render_map_pin(lat: float, lon: float, label: str):
-    """Menampilkan peta interaktif gratis beserta link titik Google Maps."""
     df_pin = pd.DataFrame([{"lat": float(lat), "lon": float(lon)}])
     st.map(df_pin, latitude="lat", longitude="lon", zoom=15, height=220)
     st.caption(f"📍 **{label}** (`{lat:.5f}, {lon:.5f}`) — [Buka Titik di Google Maps ↗]({build_gmaps_pin_url(lat, lon)})")
@@ -629,6 +972,12 @@ def render_unified_auth():
         """,
         unsafe_allow_html=True,
     )
+
+    if not is_gsheet_configured() or get_gsheet_spreadsheet() is None:
+        st.warning(
+            "⚠️ Database Google Sheets belum terhubung (`GSHEET_URL` / `gcp_service_account` belum diatur di Secrets). "
+            "Data sementara hanya tersimpan selama sesi aktif."
+        )
 
     if st.session_state.oauth_error:
         st.error(st.session_state.oauth_error)
@@ -667,6 +1016,7 @@ def render_unified_auth():
                 in_pass = st.text_input("Kata Sandi", value="", type="password", placeholder="Masukkan kata sandi")
 
                 if st.form_submit_button("Masuk Sekarang", type="primary", use_container_width=True):
+                    load_all_from_db()
                     em_clean = in_email.strip().lower()
                     if not em_clean or not in_pass:
                         st.error("Masukkan email dan kata sandi terlebih dahulu.")
@@ -702,6 +1052,7 @@ def render_unified_auth():
                     c_addr_full = st.text_input("Alamat Lengkap Kos", placeholder="Jalan, nomor, kelurahan, kota")
                     c_pass = st.text_input("Buat Kata Sandi", type="password", placeholder="Minimal 6 karakter")
                     if st.form_submit_button("Daftar sebagai Pembeli", type="primary", use_container_width=True):
+                        load_all_from_db()
                         em = c_email.strip().lower()
                         if not c_name.strip() or not em or not c_pass:
                             st.error("Nama, email, dan kata sandi wajib diisi.")
@@ -722,6 +1073,7 @@ def render_unified_auth():
                                 "payment_default": "GoPay",
                                 "diet_pref": [],
                             }
+                            save_customers_to_db()
                             login_as_customer(em, c_name.strip(), provider="email")
                             st.rerun()
             else:
@@ -736,6 +1088,7 @@ def render_unified_auth():
                     p_acc = st.text_input("Nomor Rekening / No. HP & Atas Nama", placeholder="Nomor rekening a.n. Nama")
                     p_pass = st.text_input("Buat Kata Sandi", type="password", placeholder="Minimal 6 karakter")
                     if st.form_submit_button("Daftar sebagai Mitra Katering", type="primary", use_container_width=True):
+                        load_all_from_db()
                         em = p_email.strip().lower()
                         if not p_store.strip() or not em or not p_pass:
                             st.error("Nama katering, email, dan kata sandi wajib diisi.")
@@ -769,6 +1122,7 @@ def render_unified_auth():
                                 "bank_account": p_acc.strip(),
                                 "menus": [],
                             }
+                            save_partners_to_db()
                             st.session_state.active_partner_id = new_id
                             st.session_state.role = "mitra"
                             st.session_state.authenticated = True
@@ -776,7 +1130,7 @@ def render_unified_auth():
 
 
 # ==========================================
-# TOP BAR TERPADU (SWITCH MODE & LOGOUT)
+# TOP BAR TERPADU (SWITCH MODE, SINKRONISASI & LOGOUT)
 # ==========================================
 def render_unified_topbar():
     is_mitra = st.session_state.role == "mitra"
@@ -797,7 +1151,7 @@ def render_unified_topbar():
         sub_line = f"📍 {addr_txt}"
         role_label = "MODE PEMBELI"
 
-    col_left, col_right = st.columns([3.8, 1.4])
+    col_left, col_right = st.columns([3.7, 1.5])
     with col_left:
         st.markdown(
             f"""
@@ -815,6 +1169,7 @@ def render_unified_topbar():
     with col_right:
         switch_lbl = "🛍️ Pindah ke Pembeli" if is_mitra else "👨‍🍳 Pindah ke Mitra"
         if st.button(switch_lbl, key="switch_role_btn", use_container_width=True):
+            load_all_from_db()
             if is_mitra:
                 partner = get_partner(st.session_state.active_partner_id)
                 if not st.session_state.active_customer and partner:
@@ -832,12 +1187,19 @@ def render_unified_topbar():
                 st.session_state.role = "mitra"
             st.rerun()
 
-        if st.button("🚪 Keluar (Logout)", key="logout_btn", use_container_width=True):
-            st.session_state.authenticated = False
-            st.session_state.active_customer = None
-            st.session_state.active_partner_id = None
-            st.query_params.clear()
-            st.rerun()
+        b_sync, b_out = st.columns(2)
+        with b_sync:
+            if st.button("🔄 Sync", key="sync_db_btn", use_container_width=True):
+                load_all_from_db()
+                st.toast("Data disinkronkan dari Google Sheets!")
+                st.rerun()
+        with b_out:
+            if st.button("🚪 Keluar", key="logout_btn", use_container_width=True):
+                st.session_state.authenticated = False
+                st.session_state.active_customer = None
+                st.session_state.active_partner_id = None
+                st.query_params.clear()
+                st.rerun()
 
 
 # ==============================================================================
@@ -1234,6 +1596,7 @@ def cust_cart():
 
 
 def finalize_customer_payment(pending: dict):
+    load_all_from_db()
     cust = st.session_state.active_customer
     for idx, item in enumerate(pending["cart_snapshot"]):
         partner = item["partner"]
@@ -1266,10 +1629,11 @@ def finalize_customer_payment(pending: dict):
         }
         st.session_state.orders.insert(0, new_order)
 
+    save_orders_to_db()
     st.session_state.cart = []
     st.session_state.pending_payment = None
     st.balloons()
-    st.toast("🎉 Pembayaran terverifikasi! Pesanan diteruskan ke Mitra Katering.")
+    st.toast("🎉 Pembayaran terverifikasi & pesanan tersimpan permanen ke Mitra Katering!")
     st.session_state.cust_page = "orders"
     st.rerun()
 
@@ -1366,10 +1730,12 @@ def cust_review():
     txt = st.text_area("Ulasan", placeholder="Tuliskan pengalaman berlangganan kamu...")
     if st.button("Kirim Review", type="primary"):
         if txt.strip():
+            load_all_from_db()
+            new_rid = max([r["id"] for r in st.session_state.reviews], default=0) + 1
             st.session_state.reviews.insert(
                 0,
                 {
-                    "id": len(st.session_state.reviews) + 1,
+                    "id": new_rid,
                     "partner_id": t["partner_id"],
                     "customer": st.session_state.active_customer["name"],
                     "menu": t["menu"],
@@ -1379,8 +1745,9 @@ def cust_review():
                     "reply": "",
                 },
             )
+            save_reviews_to_db()
             recalculate_partner_rating(t["partner_id"])
-            st.toast("✅ Review terkirim!")
+            st.toast("✅ Review tersimpan!")
             st.session_state.cust_page = "orders"
             st.rerun()
         else:
@@ -1415,6 +1782,7 @@ def cust_profile():
         lon_in = cc2.number_input("Longitude Titik Kos", value=float(cust.get("lon", DEFAULT_COORDS[1])), format="%.6f")
 
         if st.form_submit_button("Simpan Profil & Lokasi Kos", type="primary"):
+            load_all_from_db()
             new_lat, new_lon = lat_in, lon_in
             if find_pin and af.strip():
                 found_coords = geocode_address_free(af.strip())
@@ -1430,9 +1798,9 @@ def cust_profile():
                     "lon": float(new_lon),
                 }
             )
-            if cust["email"] in st.session_state.customers:
-                st.session_state.customers[cust["email"]].update(cust)
-            st.toast("Profil & titik peta kos berhasil diperbarui!")
+            st.session_state.customers[cust["email"]] = dict(cust)
+            save_customers_to_db()
+            st.toast("Profil & titik peta kos tersimpan permanen!")
             st.rerun()
 
     st.markdown("### 🗺️ Pratinjau Titik Pengantaran Kos Kamu")
@@ -1458,6 +1826,7 @@ def render_partner_onboarding():
             if not p_store.strip():
                 st.error("Nama katering wajib diisi.")
             else:
+                load_all_from_db()
                 coords = geocode_address_free(p_loc) or DEFAULT_COORDS
                 new_id = max(st.session_state.partners.keys(), default=0) + 1
                 st.session_state.partners[new_id] = {
@@ -1485,6 +1854,7 @@ def render_partner_onboarding():
                     "bank_account": p_acc.strip(),
                     "menus": [],
                 }
+                save_partners_to_db()
                 st.session_state.active_partner_id = new_id
                 st.rerun()
 
@@ -1634,10 +2004,13 @@ def mitra_orders():
                         o["current_day"] = 1
                         o["daily_status"] = "Menunggu Masak"
                         partner["balance_escrow"] += net
-                        st.toast("Pesanan diterima & masuk jadwal masak!")
+                        save_orders_to_db()
+                        save_partners_to_db()
+                        st.toast("Pesanan diterima & tersimpan!")
                         st.rerun()
                     if st.button("❌ Tolak", key=f"m_rej_{o['order_id']}", use_container_width=True):
                         st.session_state.orders = [x for x in st.session_state.orders if x["order_id"] != o["order_id"]]
+                        save_orders_to_db()
                         st.rerun()
 
     with t2:
@@ -1663,6 +2036,7 @@ def mitra_orders():
                     b1, b2 = st.columns(2)
                     if b1.button("Simpan", key=f"msav_{o['order_id']}", use_container_width=True):
                         o["daily_status"] = new_s
+                        save_orders_to_db()
                         st.rerun()
                     if b2.button("Hari +1", key=f"mnxt_{o['order_id']}", type="primary", use_container_width=True):
                         if o["current_day"] + 1 >= o["duration_days"]:
@@ -1672,10 +2046,13 @@ def mitra_orders():
                             net = int(o["total"] * 0.90)
                             partner["balance_escrow"] = max(0, partner["balance_escrow"] - net)
                             partner["balance_available"] += net
+                            save_orders_to_db()
+                            save_partners_to_db()
                             st.toast("🎉 Langganan selesai! Dana cair ke saldo aktif.")
                         else:
                             o["current_day"] += 1
                             o["daily_status"] = "Menunggu Masak"
+                            save_orders_to_db()
                         st.rerun()
 
     with t3:
@@ -1710,11 +2087,17 @@ def mitra_menus():
             fat = nc4.number_input("Lemak (g)", 1, 150, 12, 1)
             if st.form_submit_button("Simpan Paket Menu", type="primary"):
                 if m_name.strip() and m_desc.strip():
-                    nid = max([m["id"] for m in partner["menus"]], default=100) + 1
+                    load_all_from_db()
+                    partner = get_partner(st.session_state.active_partner_id)
+                    existing_ids = [
+                        m["id"] for p in st.session_state.partners.values() for m in p.get("menus", [])
+                    ]
+                    nid = max(existing_ids, default=100) + 1
                     chosen_tags = m_tags or ["High Protein"]
                     partner["menus"].append(
                         {
                             "id": nid,
+                            "partner_id": partner["id"],
                             "name": m_name.strip(),
                             "desc": m_desc.strip(),
                             "price": int(m_price),
@@ -1732,7 +2115,9 @@ def mitra_menus():
                     all_partner_tags.update(chosen_tags)
                     partner["badges"] = list(all_partner_tags)
 
-                    st.toast("Paket menu ditambahkan!")
+                    save_menus_to_db()
+                    save_partners_to_db()
+                    st.toast("Paket menu tersimpan permanen ke Google Sheets!")
                     st.rerun()
                 else:
                     st.error("Nama paket dan deskripsi wajib diisi.")
@@ -1748,9 +2133,11 @@ def mitra_menus():
             c2.caption(m["desc"])
             if c3.button("Nonaktifkan" if m["available"] else "Aktifkan", key=f"mtog_{m['id']}", use_container_width=True):
                 m["available"] = not m["available"]
+                save_menus_to_db()
                 st.rerun()
             if c3.button("Hapus", key=f"mdel_{m['id']}", use_container_width=True):
                 partner["menus"].pop(idx)
+                save_menus_to_db()
                 st.rerun()
 
 
@@ -1776,6 +2163,7 @@ def mitra_reviews():
                     if st.form_submit_button("Kirim Balasan", type="primary"):
                         if rep.strip():
                             r["reply"] = rep.strip()
+                            save_reviews_to_db()
                             st.rerun()
 
 
@@ -1829,6 +2217,8 @@ def mitra_finance():
                             "status": "Berhasil",
                         },
                     )
+                    save_partners_to_db()
+                    save_payouts_to_db()
                     st.toast("Pencairan dana berhasil diproses!")
                     st.rerun()
 
@@ -1884,7 +2274,8 @@ def mitra_settings():
                     "desc": ds.strip(),
                 }
             )
-            st.toast("Pengaturan & titik lokasi dapur disimpan!")
+            save_partners_to_db()
+            st.toast("Pengaturan & lokasi dapur tersimpan permanen!")
             st.rerun()
 
     st.markdown("### 🗺️ Pratinjau Lokasi Dapur Katering")
