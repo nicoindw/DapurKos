@@ -66,13 +66,15 @@ def is_gsheet_configured() -> bool:
 @st.cache_resource
 def get_gsheet_spreadsheet():
     if not is_gsheet_configured():
+        st.error("Detail Error: `GSHEET_URL` atau `[gcp_service_account]` tidak terbaca di Secrets.")
         return None
     try:
         sa_info = dict(st.secrets["gcp_service_account"])
         creds = Credentials.from_service_account_info(sa_info, scopes=GSHEET_SCOPES)
         client = gspread.authorize(creds)
         return client.open_by_url(st.secrets["GSHEET_URL"].strip())
-    except Exception:
+    except Exception as e:
+        st.error(f"Detail Error Google Sheets: {type(e).__name__} — {e}")
         return None
 
 
